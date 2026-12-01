@@ -22,6 +22,9 @@ mutate() { # id file old new
   elif run; then echo "SURVIVED  $1"; bad=1; else echo "killed    $1"; fi
   cp "$t/orig" "$t/pkg/imagebuild/$2"
 }
+mutate omit-history-dropped imagebuild.go 'args = append(args, "--omit-history")' 'args = args[:len(args):len(args)]'
+mutate annotations-dropped imagebuild.go ', {"--annotation", s.Annotations}}' '}'
+mutate docker-history-flags-allowed imagebuild.go 'if b.runtime != "podman" && (s.OmitHistory || len(s.Annotations) > 0) {' 'if b.runtime == "" && (s.OmitHistory || len(s.Annotations) > 0) {'
 mutate no-rewrite-timestamp imagebuild.go ', "--rewrite-timestamp")' ')'
 mutate docker-reproducible-allowed imagebuild.go 'if s.SourceDateEpoch != nil && b.runtime != "podman" {' 'if s.SourceDateEpoch != nil && b.runtime == "" {'
 mutate docker-pull-allowed imagebuild.go 'case !s.PullMissing:' 'case false:'
