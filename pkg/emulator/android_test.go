@@ -661,9 +661,13 @@ func TestBootResult_AttestationSchemaUnchanged(t *testing.T) {
 	// so downstream attestation consumers (scripts/tag.sh) see no schema
 	// change. Additive, nil-safe, attestation-invisible: same contract
 	// class as BootDiag.
+	//
+	// LaunchToken was added 2026-12-01 (process-ownership fix): what
+	// CleanupOwned needs to prove a process is this launch's. Additive and
+	// attestation-invisible, same contract class.
 	expectedFields := []string{
 		"AVD", "ADBPort", "BootCompleted", "BootDiag", "BootDuration",
-		"ConsolePort", "Error", "ResolvedAVDName", "Started",
+		"ConsolePort", "Error", "LaunchToken", "ResolvedAVDName", "Started",
 	}
 	bootResultType := reflect.TypeOf(BootResult{})
 	require.Equal(t, len(expectedFields), bootResultType.NumField(),

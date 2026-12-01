@@ -64,21 +64,16 @@ func (f *fakeKiller) Signal(pid int, sig syscall.Signal) error {
 }
 
 func (f *fakeKiller) Exists(pid int) bool {
-	// Note: cleanupWithDeps calls Exists only during the SIGTERM
-	// grace-window poll, never after SIGKILL — so the post-SIGKILL
-	// branch from a prior implementation was dead code and has been
-	// removed. The Surviving-after-SIGKILL path is controlled
-	// instead by fakeKiller.Signal() return values; today Signal()
-	// always returns nil so Surviving is structurally untestable
-	// without further fake extension.
+	// SIGKILL ends the process. After only SIGTERM, aliveAfter decides. The
+	// Surviving path is covered by stubbornKiller (android_test.go).
 	sent := f.sent[pid]
 	for _, s := range sent {
 		if s == syscall.SIGKILL {
 			return false
 		}
-		if s == syscall.SIGTERM {
-			return f.aliveAfter[syscall.SIGTERM][pid]
-		}
+	}
+	if len(sent) > 0 {
+		return f.aliveAfter[syscall.SIGTERM][pid]
 	}
 	return true // never signalled — alive
 }
