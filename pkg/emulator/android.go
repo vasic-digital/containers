@@ -12,6 +12,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"digital.vasic.containers/pkg/cache"
@@ -26,16 +27,11 @@ import (
 // Current package-level mutable seams (every entry MUST be listed here
 // so the discoverable surface stays exhaustive — adding a new seam
 // without extending this list is itself a clause-6.J bluff vector):
-//   - killByPortHook         (Teardown's KillByPort fast-path injection)
+//   - processDeps            (walker + killer used to stop our own launches;
+//                             declared in ownership.go)
 //   - teardownGracePeriod    (Teardown's wall-clock wait for emulator exit)
 //   - loadManifestHook       (ensureSystemImageViaCache's cache.Manifest loader)
 //   - cacheStoreFactory      (ensureSystemImageViaCache's cache.Store factory)
-
-// killByPortHook is the package-level seam tests use to substitute a
-// fake KillByPort implementation. Production Teardown uses the real
-// KillByPort; tests override this so they don't have to spawn real
-// QEMU processes to test the fast-path branch.
-var killByPortHook = KillByPort
 
 // adbHygieneHook is the package-level seam that lets tests bypass the
 // pre-boot ADB hygiene reset (ResetADBHygiene) without needing to add
@@ -88,10 +84,9 @@ func defaultCacheRoot() string {
 	return filepath.Join(root, "vasic-digital", "containers-images")
 }
 
-// teardownGracePeriod is the wall-clock time Teardown waits after
-// `adb emu kill` before invoking the KillByPort fast-path. Set short
-// in tests so the suite stays fast; defaults to 30 seconds in
-// production (matches the 2026-05-05 grace already in the file).
+// teardownGracePeriod is how long Teardown waits after SIGTERM before it
+// SIGKILLs the emulator it launched. Set short in tests; 30 seconds in
+// production, because qemu can take 10-30 seconds to exit.
 var teardownGracePeriod = 30 * time.Second
 
 // CommandExecutor is the seam through which the AndroidEmulator runs
@@ -126,12 +121,16 @@ func (osExecutor) Start(_ context.Context, name string, args ...string) error {
 	cmd.Stdout = nil
 	cmd.Stderr = nil
 	cmd.Stdin = nil
+	return startDetached(cmd)
+}
+
+func startDetached(cmd *exec.Cmd) error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
 	// Release the child's resources so the runner doesn't accumulate
-	// zombies. We don't Wait() — the emulator process lives until
-	// Teardown sends `adb emu kill`.
+	// zombies. We don't Wait() here — the emulator process lives until
+	// Teardown stops it.
 	go func() { _ = cmd.Wait() }()
 	return nil
 }
@@ -167,6 +166,33 @@ type AndroidEmulator struct {
 	// to the gradle invocation, mirroring Containerized's identical
 	// field — see gradlePropertiesSetter for the rationale.
 	gradleProperties []string
+
+	// launches records, by console port, the launches this instance made.
+	// Teardown and WaitForBoot stop only these.
+	mu       sync.Mutex
+	launches map[int]OwnedLaunch
+}
+
+func (a *AndroidEmulator) recordLaunch(consolePort int, l OwnedLaunch) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.launches == nil {
+		a.launches = make(map[int]OwnedLaunch)
+	}
+	a.launches[consolePort] = l
+}
+
+func (a *AndroidEmulator) launchOn(consolePort int) (OwnedLaunch, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	l, ok := a.launches[consolePort]
+	return l, ok
+}
+
+func (a *AndroidEmulator) forgetLaunch(consolePort int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.launches, consolePort)
 }
 
 // NewAndroidEmulator constructs an AndroidEmulator that uses the real
@@ -803,9 +829,22 @@ func (a *AndroidEmulator) Boot(
 
 	// We launch the emulator detached. Start (vs Execute) means the
 	// underlying process keeps running after this call returns; the
-	// caller must invoke Teardown via `adb emu kill` to stop it.
+	// caller must invoke Teardown to stop it.
+	//
+	// The launch token goes into the environment of the started process. It is
+	// what later proves that a process is ours. An executor that cannot set it
+	// yields an empty token, and that launch is never signalled.
+	launch := OwnedLaunch{AVD: avd.Name}
 	startedAt := time.Now()
-	if err := a.executor.Start(ctx, a.emulatorBinary(), args...); err != nil {
+	var startErr error
+	if es, ok := a.executor.(envStarter); ok {
+		if launch.Token, startErr = newLaunchToken(); startErr == nil {
+			startErr = es.StartWithEnv(ctx, []string{launch.envEntry()}, a.emulatorBinary(), args...)
+		}
+	} else {
+		startErr = a.executor.Start(ctx, a.emulatorBinary(), args...)
+	}
+	if err := startErr; err != nil {
 		return BootResult{
 			AVD:          avd,
 			Started:      false,
@@ -824,27 +863,21 @@ func (a *AndroidEmulator) Boot(
 		// consuming CPU/RAM and holding AVD lock files, which would cause
 		// the NEXT boot attempt to also time out.
 		//
-		// We use Cleanup() here (not KillByPort) because we don't know the
-		// port — the discovery timeout means we never learned which port the
-		// emulator bound to. Cleanup(avd.Name) is ownership-scoped: it reaps
-		// ONLY the qemu-system-* carrying `-avd <avd.Name>` in its argv
-		// (§11.4.174), never every host qemu-system-*.
-		cleanupReport, cleanupErr := Cleanup(ctx, avd.Name)
-		if cleanupErr != nil {
-			fmt.Fprintf(os.Stderr,
-				"[boot] cleanup after port-discovery timeout: %v\n",
-				cleanupErr,
-			)
-		} else {
-			fmt.Fprintf(os.Stderr,
-				"[boot] cleanup after port-discovery timeout: "+
-					"found=%v terminated=%v killed=%v surviving=%v\n",
-				cleanupReport.Found,
-				cleanupReport.TerminatedTERM,
-				cleanupReport.KilledKILL,
-				cleanupReport.Surviving,
-			)
-		}
+		// Only the process carrying this launch's token is signalled.
+		walker, k := processDeps()
+		rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		cleanupReport, cleanupErr := reapOwned(rctx, launch, walker, k, 5*time.Second)
+		rcancel()
+		fmt.Fprintf(os.Stderr,
+			"[boot] cleanup after port-discovery timeout: "+
+				"found=%v terminated=%v killed=%v surviving=%v refused=%v err=%v\n",
+			cleanupReport.Found,
+			cleanupReport.TerminatedTERM,
+			cleanupReport.KilledKILL,
+			cleanupReport.Surviving,
+			cleanupReport.Refused,
+			cleanupErr,
+		)
 
 		// Capture diagnostic snapshot so the operator can see WHY the
 		// boot timed out (per clause 6.I Group-B diag intent).
@@ -855,15 +888,18 @@ func (a *AndroidEmulator) Boot(
 			BootDuration: time.Since(startedAt),
 			Error:        fmt.Errorf("emulator port discovery failed: %w", derr),
 			BootDiag:     &diag,
+			LaunchToken:  launch.Token,
 		}, derr
 	}
 
+	a.recordLaunch(newPort, launch)
 	return BootResult{
 		AVD:          avd,
 		Started:      true,
 		BootDuration: time.Since(startedAt),
 		ConsolePort:  newPort,
 		ADBPort:      newPort + 1,
+		LaunchToken:  launch.Token,
 	}, nil
 }
 
@@ -942,43 +978,25 @@ func (a *AndroidEmulator) WaitForBoot(
 		}
 	}
 
-	// Boot timed out. Reap the emulator process to prevent a hot zombie:
-	// the qemu-system-* process is still alive consuming ~370% CPU and
-	// holding AVD lock files. KillByPort targets the specific emulator by
-	// its console port (port-1 of the ADB port) to avoid touching sibling
-	// emulators on other ports.
-	//
-	// consolePort = adbPort - 1 (the canonical relationship between the
-	// emulator's console port and its ADB port).
-	consolePort := port - 1
-	killReport, killErr := KillByPort(ctx, consolePort)
-	if killErr != nil {
+	// Boot timed out. Stop the emulator to prevent a hot zombie, but only the
+	// one this instance launched on this port. For a port it did not launch,
+	// nothing is signalled (§11.4.174).
+	consolePort := port - port%2
+	if launch, ok := a.launchOn(consolePort); ok {
+		walker, k := processDeps()
+		rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		report, rerr := reapOwned(rctx, launch, walker, k, 5*time.Second)
+		rcancel()
 		fmt.Fprintf(os.Stderr,
-			"[wait-for-boot] KillByPort(%d) after timeout: %v\n",
-			consolePort, killErr,
+			"[wait-for-boot] reap after timeout: terminated=%v killed=%v surviving=%v refused=%v err=%v\n",
+			report.TerminatedTERM, report.KilledKILL, report.Surviving, report.Refused, rerr,
 		)
-	} else if killReport.Matched > 0 {
-		fmt.Fprintf(os.Stderr,
-			"[wait-for-boot] KillByPort(%d): matched=%d sigtermed=%v sigkilled=%v surviving=%v\n",
-			consolePort,
-			killReport.Matched,
-			killReport.Sigtermed,
-			killReport.Sigkilled,
-			killReport.Surviving,
-		)
+		if rerr == nil && len(report.Surviving) == 0 {
+			a.forgetLaunch(consolePort)
+		}
 	} else {
-		// Matched=0 means KillByPort found no process with "-port <consolePort>":
-		// either our emulator on this port already exited (nothing OURS to reap)
-		// or its qemu child does not carry "-port <consolePort>" adjacently. Per
-		// §11.4.174 we do NOT fall back to a host-wide "qemu-system-" comm reap
-		// here — that would SIGKILL foreign / concurrent emulators (and, in
-		// concurrent-matrix mode, sibling emulators mid-test) that merely share
-		// the process name. avd is not in this method's scope, so there is no
-		// ownership token to scope a reap by; a genuinely-stuck OUR emulator that
-		// KillByPort could not match is a KillByPort port-signature gap to fix at
-		// its source, never a host-wide name-kill.
 		fmt.Fprintf(os.Stderr,
-			"[wait-for-boot] KillByPort(%d) matched 0; not falling back to host-wide reap (§11.4.174 ownership scoping)\n",
+			"[wait-for-boot] emulator-%d was not launched by this instance; signalling nothing\n",
 			consolePort,
 		)
 	}
@@ -1108,159 +1126,40 @@ func (a *AndroidEmulator) setGradleProperties(properties []string) {
 	}
 }
 
-// Teardown stops a host-direct emulator via
-// `adb -s emulator-<consolePort> emu kill`, then waits for it to leave
-// `adb devices` before returning. port is that emulator's console or adb
-// port; it must not be the port of an unrelated network device.
+// Teardown stops the emulator that THIS instance launched on port (its
+// console or adb port) and returns once the process has exited: SIGTERM, up to
+// teardownGracePeriod, then SIGKILL.
 //
-// Forensic anchor (2026-05-05): `adb emu kill` returns "OK: killing
-// emulator, bye bye" almost immediately, but the underlying qemu-system
-// process can take 10-30 seconds to actually exit. The pre-fix Teardown
-// returned as soon as the kill command came back — so the next iteration's
-// Boot started before the previous emulator's port (5554/5555) was freed.
-// The new emulator landed on 5556/5557, and after the discovery-fix in
-// commit 648a4bb the matrix correctly tested it, but accumulated 5
-// concurrently-running emulators by iteration 5 — causing CPU/RAM
-// pressure that produced flakes in the API 35 row of the 5-AVD matrix
-// (whose standalone single-AVD run passed cleanly).
+// It signals only the process that carries the launch token (see
+// ownership.go). It does not use `adb emu kill`: that command reaches whatever
+// emulator holds the console port, and nothing proves that is ours (two boots
+// running at once can swap the ports they discover). For a port this instance
+// did not launch, or when ownership cannot be proven, it signals nothing and
+// returns an error wrapping ErrOwnershipUnproven.
 //
-// Fix: after `adb emu kill`, poll `adb devices` until the emulator's
-// entry transitions out of "device" state (typically becomes "offline"
-// or is removed entirely). Bound the wait at 30 seconds. If the process
-// is still alive past the timeout, return an error so the matrix
-// runner's caller can decide whether to escalate (SIGKILL the qemu pid).
+// Waiting for the exit matters: a next Boot started before the previous
+// emulator is gone lands on other ports and the instances pile up (forensic
+// anchor 2026-05-05).
 func (a *AndroidEmulator) Teardown(ctx context.Context, port int) error {
-	// An emulator owns an even console port and the next (odd) adb port.
-	// Callers pass either one (Boot returns both; the matrix and canary
-	// runners pass ADBPort). `adb emu <cmd>` is a console command that adb
-	// accepts only for the `emulator-<consolePort>` serial: with
-	// `-s localhost:<adbPort>` it exits 1, even after `adb connect`, and
-	// the emulator keeps running.
 	console := port - port%2
-	serial := fmt.Sprintf("emulator-%d", console)
-	// "Still alive" means adb lists the console serial, or a network
-	// serial for the port passed in or for the adb port, as "device".
-	target := fmt.Sprintf("localhost:%d", port)
-	alive := map[string]bool{
-		serial:                                 true,
-		target:                                 true,
-		fmt.Sprintf("localhost:%d", console+1): true,
-	}
-	out, err := a.executor.Execute(
-		ctx, a.adbBinary(), "-s", serial, "emu", "kill",
-	)
-	if err != nil {
-		return fmt.Errorf("adb emu kill failed: %w; output=%s", err, out)
-	}
-
-	// Poll for the emulator to actually exit. Bound by teardownGracePeriod
-	// (30s in production; tests override to keep the suite fast). "Exit"
-	// means: none of the serials in alive is in `adb devices` output
-	// as "device" (it may briefly show "offline" while
-	// disconnecting; that's fine — we treat that as gone).
-	//
-	// EMU-1 (GENY-1/CF-1 class, §11.4.108): bind every `adb devices` poll
-	// exec to a context derived from teardownGracePeriod, NOT the raw
-	// caller ctx. Real callers pass context.Background(); without this, a
-	// wedged `adb devices` hangs Teardown FOREVER past teardownGracePeriod
-	// because the underlying exec.CommandContext(ctx, ...) never gets
-	// cancelled.
-	deadline := time.Now().Add(teardownGracePeriod)
-	cctx, cancel := context.WithDeadline(ctx, deadline)
-	defer cancel()
-	for time.Now().Before(deadline) {
-		devicesOut, derr := a.executor.Execute(cctx, a.adbBinary(), "devices")
-		if derr != nil {
-			// Best effort; if adb itself fails, treat as kill-success
-			// so we don't deadlock the matrix runner.
-			return nil
-		}
-		stillAlive := false
-		for _, line := range strings.Split(string(devicesOut), "\n") {
-			fields := strings.Fields(line)
-			if len(fields) >= 2 && alive[fields[0]] && fields[1] == "device" {
-				stillAlive = true
-				break
-			}
-		}
-		if !stillAlive {
-			return nil
-		}
-		select {
-		case <-cctx.Done():
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			// Our own internal teardownGracePeriod elapsed, not the
-			// caller's ctx — fall through; the loop condition below
-			// becomes false and the KillByPort fast-path below runs,
-			// exactly as before this fix.
-		case <-time.After(1 * time.Second):
-		}
-	}
-
-	// Group B fast-path: the adb-emu-kill grace expired but the
-	// emulator is still in /proc. Try a port-strict force-kill via
-	// emulator.KillByPort. Matched==0 means no /proc entry passed
-	// the strict adjacent-token check — concurrent emulators on
-	// other ports are untouched, and we surface the original
-	// "did not exit" error so the matrix runner records an honest
-	// row failure.
-	report, kerr := killByPortHook(ctx, console)
-	if kerr != nil {
-		// Forensic-only: log the KillByPort error but fall through
-		// to the "did not exit" return. KillByPort errors are
-		// best-effort signals, not gating ones.
-		fmt.Fprintf(os.Stderr,
-			"[teardown] KillByPort fast-path failed for port %d: %v\n",
-			console, kerr,
-		)
-	}
-	if report.Matched == 0 {
+	launch, ok := a.launchOn(console)
+	if !ok {
 		return fmt.Errorf(
-			"emulator on %s did not exit within %s after `adb emu kill`; KillByPort matched 0 processes (skip-on-mismatch safety)",
-			target, teardownGracePeriod,
+			"teardown of emulator-%d refused: not launched by this instance: %w",
+			console, ErrOwnershipUnproven,
 		)
 	}
-	// Re-poll briefly for /proc clearing.
-	//
-	// EMU-1 (GENY-1/CF-1 class, §11.4.108): same deadline-binding fix as
-	// the first poll loop above, scoped to this shorter post-KillByPort
-	// grace window.
-	postDeadline := time.Now().Add(5 * time.Second)
-	postCctx, postCancel := context.WithDeadline(ctx, postDeadline)
-	defer postCancel()
-	for time.Now().Before(postDeadline) {
-		devicesOut, derr := a.executor.Execute(postCctx, a.adbBinary(), "devices")
-		if derr != nil {
-			return nil
-		}
-		stillAlive := false
-		for _, line := range strings.Split(string(devicesOut), "\n") {
-			fields := strings.Fields(line)
-			if len(fields) >= 2 && alive[fields[0]] && fields[1] == "device" {
-				stillAlive = true
-				break
-			}
-		}
-		if !stillAlive {
-			return nil
-		}
-		select {
-		case <-postCctx.Done():
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			// Our own internal post-KillByPort grace elapsed, not the
-			// caller's ctx — fall through; the loop condition below
-			// becomes false and the final "did not exit" error is
-			// returned, exactly as before this fix.
-		case <-time.After(500 * time.Millisecond):
-		}
+	walker, k := processDeps()
+	report, err := reapOwned(ctx, launch, walker, k, teardownGracePeriod)
+	if err != nil {
+		return fmt.Errorf("teardown of emulator-%d: %w", console, err)
 	}
-	return fmt.Errorf(
-		"emulator on %s did not exit within %s + KillByPort grace; %d process(es) still alive (sigtermed=%v sigkilled=%v surviving=%v)",
-		target, teardownGracePeriod,
-		report.Matched, report.Sigtermed, report.Sigkilled, report.Surviving,
-	)
+	if len(report.Surviving) > 0 {
+		return fmt.Errorf(
+			"teardown of emulator-%d: pids %v still alive after SIGKILL",
+			console, report.Surviving,
+		)
+	}
+	a.forgetLaunch(console)
+	return nil
 }

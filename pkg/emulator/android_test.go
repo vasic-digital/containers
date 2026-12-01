@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -278,81 +279,38 @@ func TestAndroidEmulator_Install_RejectsMissingAPK(t *testing.T) {
 		"adb invocation MUST NOT happen when apk file is missing")
 }
 
-// TestAndroidEmulator_Teardown_InvokesAdbEmuKill pins the teardown
-// path. Falsifiability: change "kill" to anything else → this test
-// fails because the kill-call args no longer contain "kill".
-func TestAndroidEmulator_Teardown_InvokesAdbEmuKill(t *testing.T) {
-	exec := &fakeExecutor{
-		scripts: map[string]fakeScript{},
-		// 2026-05-05 wait-for-exit: simulate the emulator disappearing
-		// from `adb devices` immediately after `adb emu kill`. Without
-		// this, the polling loop in Teardown would time out.
-		sequencedScripts: map[string][]fakeScript{
-			"/sdk/platform-tools/adb devices": {
-				{Out: []byte("List of devices attached\n")},
-			},
-		},
+// ownedFixture is an emulator instance that "launched" pid 7777 on console
+// port 5554, with a fake process table behind processDeps. It records adb
+// calls through exec.
+func ownedFixture(t *testing.T, exec CommandExecutor, k killer) *AndroidEmulator {
+	t.Helper()
+	w := fakeProcWalker{
+		pids:     map[int]string{7777: "qemu-system-x86_64"},
+		cmdlines: map[int][]string{7777: {"qemu-system-x86_64", "-avd", "A1"}},
 	}
-	emu := NewAndroidEmulatorWithExecutor("/sdk", exec)
-	err := emu.Teardown(context.Background(), 5555)
-	require.NoError(t, err)
-	// Expect the kill call AND at least one adb-devices poll. The
-	// kill must come first so the device is on its way out before we poll.
-	require.GreaterOrEqual(t, len(exec.calls), 1)
-	first := exec.calls[0]
-	assert.Equal(t, "/sdk/platform-tools/adb", first.Name)
-	expected := []string{"-s", "emulator-5554", "emu", "kill"}
-	assert.Equal(t, expected, first.Args, "first call MUST be the kill")
+	prevDeps, prevGrace := processDeps, teardownGracePeriod
+	processDeps = func() (procWalker, killer) { return w, k }
+	teardownGracePeriod = 300 * time.Millisecond
+	t.Cleanup(func() { processDeps, teardownGracePeriod = prevDeps, prevGrace })
+	em := NewAndroidEmulatorWithExecutor("/sdk", exec)
+	em.recordLaunch(5554, OwnedLaunch{AVD: "A1", Token: "t"})
+	return em
 }
 
-// TestAndroidEmulator_Teardown_WaitsForEmulatorToActuallyExit is the
-// regression test for the 2026-05-05 Teardown wait-for-exit fix.
-//
-// Forensic anchor: `adb -s localhost:5555 emu kill` returns "OK"
-// almost immediately, but the qemu-system process can take 10-30s to
-// actually exit. The pre-fix Teardown returned immediately, causing
-// the matrix runner's next iteration to start while the previous
-// emulator was still alive on 5554/5555. The new emulator landed on
-// a different port — which the discovery fix (commit 648a4bb) handles
-// correctly — but 5 simultaneous emulators caused CPU/RAM contention
-// that produced flakes in late iterations.
-//
-// This test simulates: kill returns OK → first poll shows device
-// still alive → second poll shows device gone. Teardown MUST return
-// only AFTER the second poll, NOT after the first.
-//
-// Falsifiability:
-//
-//	Mutation: revert Teardown to the pre-fix form (return immediately
-//	          after kill, no polling).
-//	Observed-Failure: this test would fail because the call count
-//	          would be 1 (kill only), not 2+ (kill + at least one poll).
-//	Reverted: yes — post-revert this test passes.
-func TestAndroidEmulator_Teardown_WaitsForEmulatorToActuallyExit(t *testing.T) {
-	exec := &fakeExecutor{
-		scripts: map[string]fakeScript{},
-		sequencedScripts: map[string][]fakeScript{
-			"/sdk/platform-tools/adb devices": {
-				// First poll: emulator still alive (qemu hasn't exited yet)
-				{Out: []byte("List of devices attached\nemulator-5554\tdevice\nlocalhost:5555\tdevice\n")},
-				// Second poll: emulator gone
-				{Out: []byte("List of devices attached\n")},
-			},
-		},
+// Teardown accepts the console or the adb port, signals only its own launch
+// and sends no adb command (so never `emu kill` to a port).
+func TestAndroidEmulator_Teardown_StopsOwnedLaunch(t *testing.T) {
+	for name, port := range map[string]int{"adb port from Boot": 5555, "console port": 5554} {
+		t.Run(name, func(t *testing.T) {
+			exec := &fakeExecutor{scripts: map[string]fakeScript{}}
+			k := newFakeKiller()
+
+			require.NoError(t, ownedFixture(t, exec, k).Teardown(context.Background(), port))
+
+			assert.Equal(t, []syscall.Signal{syscall.SIGTERM}, k.sent[7777])
+			assert.Empty(t, exec.calls)
+		})
 	}
-	emu := NewAndroidEmulatorWithExecutor("/sdk", exec)
-	err := emu.Teardown(context.Background(), 5555)
-	require.NoError(t, err)
-	// We expect 1 kill call + at least 2 poll calls (one that saw
-	// "still alive", one that saw "gone"). Total >= 3.
-	devicesCalls := 0
-	for _, c := range exec.calls {
-		if c.Name == "/sdk/platform-tools/adb" && len(c.Args) == 1 && c.Args[0] == "devices" {
-			devicesCalls++
-		}
-	}
-	assert.GreaterOrEqual(t, devicesCalls, 2,
-		"Teardown MUST poll adb devices at least twice (once seeing 'alive', once seeing 'gone'); got %d", devicesCalls)
 }
 
 // TestAndroidEmulator_RunInstrumentation_RejectsEmptyTestClass pins
@@ -459,138 +417,44 @@ func TestAndroidEmulator_Boot_DiscoversNewSerial_WhenPriorEmulatorPersists(t *te
 // Note: this test passes a custom-shortened context to keep test time
 // reasonable. The production timeout is 60s; we simulate it as
 // "discovery exhausted" via a deadline-bounded context.
-// ---------------------------------------------------------------------
-// Teardown fast-path tests — Group B
-//
-// After the existing 30s `adb emu kill` grace expires, Teardown invokes
-// emulator.KillByPort(consolePort) to attempt a port-strict force-kill.
-// On match, Teardown returns nil (the emulator was stuck but is now
-// gone). On mismatch (Matched=0), Teardown returns the original
-// "emulator did not exit" error — concurrent emulators on other ports
-// are untouched.
-//
-// SAFETY: these tests verify the skip-on-mismatch invariant. The
-// production code MUST NOT broaden the kill criterion to any process
-// that "looks like" a stuck emulator.
-// ---------------------------------------------------------------------
-
-// fakeAdbExecutorAlwaysAlive is a CommandExecutor whose Execute() returns
-// `adb devices` output that always includes the target localhost:<port>
-// in "device" state — simulating a stuck emulator that ignores `adb emu
-// kill`.
-type fakeAdbExecutorAlwaysAlive struct {
-	port int
+// stubbornKiller ignores SIGTERM; with immortal set it ignores SIGKILL too.
+type stubbornKiller struct {
+	immortal bool
+	sent     []syscall.Signal
 }
 
-func (f fakeAdbExecutorAlwaysAlive) Execute(_ context.Context, _ string, args ...string) ([]byte, error) {
-	// adb -s localhost:<port> emu kill — pretend it succeeds
-	if len(args) >= 4 && args[2] == "emu" && args[3] == "kill" {
-		return []byte("OK: killing emulator, bye bye\n"), nil
-	}
-	// adb devices — always report localhost:<port> as alive
-	if len(args) == 1 && args[0] == "devices" {
-		return []byte(fmt.Sprintf("List of devices attached\nlocalhost:%d\tdevice\n", f.port)), nil
-	}
-	return nil, nil
-}
-
-func (f fakeAdbExecutorAlwaysAlive) Start(_ context.Context, _ string, _ ...string) error {
+func (s *stubbornKiller) Signal(_ int, sig syscall.Signal) error {
+	s.sent = append(s.sent, sig)
 	return nil
 }
 
-func TestTeardown_FastPath_SkipsOnMismatch(t *testing.T) {
-	// Save and replace package-level KillByPort hook so the test is
-	// hermetic. The production implementation walks /proc.
-	prev := killByPortHook
-	killByPortHook = func(_ context.Context, _ int) (KillReport, error) {
-		// Mismatch: no /proc entry has -port <port> adjacent.
-		return KillReport{Matched: 0}, nil
-	}
-	defer func() { killByPortHook = prev }()
-
-	// Use a short test-only Teardown timeout so the 30s grace is
-	// compressed for the test.
-	prevGrace := teardownGracePeriod
-	teardownGracePeriod = 200 * time.Millisecond
-	defer func() { teardownGracePeriod = prevGrace }()
-
-	a := NewAndroidEmulatorWithExecutor("/opt/android-sdk", fakeAdbExecutorAlwaysAlive{port: 5554})
-	err := a.Teardown(context.Background(), 5554)
-	if err == nil {
-		t.Fatalf("expected Teardown to return an error when KillByPort.Matched==0 and emulator persists, got nil")
-	}
-	if !strings.Contains(err.Error(), "did not exit") {
-		t.Fatalf("expected error to mention 'did not exit', got: %v", err)
-	}
+func (s *stubbornKiller) Exists(int) bool {
+	return s.immortal || len(s.sent) == 0 || s.sent[len(s.sent)-1] != syscall.SIGKILL
 }
 
-// fakeAdbExecutorStuckThenGone reports the target as alive on the first
-// `adb devices` call and gone on subsequent calls — simulating a stuck
-// emulator that the KillByPort fast-path successfully clears.
-type fakeAdbExecutorStuckThenGone struct {
-	port  int
-	calls int
+// A launch that ignores SIGTERM is SIGKILLed after the grace period.
+func TestAndroidEmulator_Teardown_EscalatesAfterGrace(t *testing.T) {
+	k := &stubbornKiller{}
+	em := ownedFixture(t, &fakeExecutor{scripts: map[string]fakeScript{}}, k)
+	started := time.Now()
+
+	require.NoError(t, em.Teardown(context.Background(), 5555))
+
+	assert.Equal(t, []syscall.Signal{syscall.SIGTERM, syscall.SIGKILL}, k.sent)
+	assert.GreaterOrEqual(t, time.Since(started), teardownGracePeriod, "SIGKILL before the grace period ended")
 }
 
-func (f *fakeAdbExecutorStuckThenGone) Execute(_ context.Context, _ string, args ...string) ([]byte, error) {
-	if len(args) >= 4 && args[2] == "emu" && args[3] == "kill" {
-		return []byte("OK: killing emulator, bye bye\n"), nil
-	}
-	if len(args) == 1 && args[0] == "devices" {
-		f.calls++
-		if f.calls <= 2 {
-			return []byte(fmt.Sprintf("List of devices attached\nlocalhost:%d\tdevice\n", f.port)), nil
-		}
-		return []byte("List of devices attached\n"), nil
-	}
-	return nil, nil
-}
+// A process that survives SIGKILL is an error, and the launch stays recorded.
+func TestAndroidEmulator_Teardown_ReportsSurvivor(t *testing.T) {
+	k := &stubbornKiller{immortal: true}
+	em := ownedFixture(t, &fakeExecutor{scripts: map[string]fakeScript{}}, k)
 
-func (f *fakeAdbExecutorStuckThenGone) Start(_ context.Context, _ string, _ ...string) error {
-	return nil
-}
+	err := em.Teardown(context.Background(), 5555)
 
-func TestTeardown_FastPath_SucceedsAfterKillByPort(t *testing.T) {
-	prev := killByPortHook
-	// Observable: record whether the KillByPort fast-path was actually
-	// taken AND on which port — a no-error return alone would not prove the
-	// stuck emulator went through the force-kill path (it could have exited
-	// on the first poll, exercising nothing).
-	killByPortCalls := 0
-	killByPortPort := -1
-	killByPortHook = func(_ context.Context, port int) (KillReport, error) {
-		killByPortCalls++
-		killByPortPort = port
-		return KillReport{Matched: 1, Sigtermed: []int{12345}}, nil
-	}
-	defer func() { killByPortHook = prev }()
-	prevGrace := teardownGracePeriod
-	teardownGracePeriod = 200 * time.Millisecond
-	defer func() { teardownGracePeriod = prevGrace }()
-
-	exec := &fakeAdbExecutorStuckThenGone{port: 5554}
-	a := NewAndroidEmulatorWithExecutor("/opt/android-sdk", exec)
-	err := a.Teardown(context.Background(), 5554)
-	require.NoError(t, err,
-		"Teardown must succeed after KillByPort cleared the stuck emulator")
-
-	// Observable post-condition 1 (fast-path taken): the grace poll exhausted
-	// while the emulator was still alive, so the KillByPort fast-path MUST
-	// have fired exactly once for the target port — proving the stuck-then-
-	// killed path, not a trivial first-poll exit.
-	assert.Equal(t, 1, killByPortCalls,
-		"KillByPort fast-path must be invoked exactly once for the stuck emulator")
-	assert.Equal(t, 5554, killByPortPort,
-		"KillByPort must target the port under teardown")
-
-	// Observable post-condition 2 (state delta): after a successful teardown
-	// the emulator is genuinely gone — a fresh `adb devices` no longer lists
-	// localhost:5554 as a connected "device". This asserts the end state the
-	// user cares about, not merely the absence of an error.
-	devicesOut, derr := exec.Execute(context.Background(), "adb", "devices")
-	require.NoError(t, derr, "post-teardown `adb devices` probe must succeed")
-	assert.NotContains(t, string(devicesOut), "localhost:5554\tdevice",
-		"emulator localhost:5554 must no longer be a connected device after teardown")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "still alive")
+	_, still := em.launchOn(5554)
+	assert.True(t, still)
 }
 
 func TestAndroidEmulator_Boot_FailsWhenNoNewSerialAppears(t *testing.T) {
@@ -797,9 +661,13 @@ func TestBootResult_AttestationSchemaUnchanged(t *testing.T) {
 	// so downstream attestation consumers (scripts/tag.sh) see no schema
 	// change. Additive, nil-safe, attestation-invisible: same contract
 	// class as BootDiag.
+	//
+	// LaunchToken was added 2026-12-01 (process-ownership fix): what
+	// CleanupOwned needs to prove a process is this launch's. Additive and
+	// attestation-invisible, same contract class.
 	expectedFields := []string{
 		"AVD", "ADBPort", "BootCompleted", "BootDiag", "BootDuration",
-		"ConsolePort", "Error", "ResolvedAVDName", "Started",
+		"ConsolePort", "Error", "LaunchToken", "ResolvedAVDName", "Started",
 	}
 	bootResultType := reflect.TypeOf(BootResult{})
 	require.Equal(t, len(expectedFields), bootResultType.NumField(),

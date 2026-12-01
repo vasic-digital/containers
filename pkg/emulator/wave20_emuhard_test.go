@@ -131,56 +131,9 @@ func TestWaitForBoot_EMU1_deadlineBoundsWedgedAdb(t *testing.T) {
 	}
 }
 
-// emu1TeardownExecutor lets the initial `adb emu kill` succeed
-// immediately (matching real adb's near-instant "OK: killing emulator,
-// bye bye" response), then blocks the SUBSEQUENT `adb devices` poll
-// calls on the ctx ACTUALLY PASSED to Execute — isolating the guard to
-// exactly the poll loop under test (EMU-1c) rather than hanging before
-// the loop is ever reached.
-type emu1TeardownExecutor struct{}
-
-func (emu1TeardownExecutor) Execute(ctx context.Context, _ string, args ...string) ([]byte, error) {
-	if len(args) > 0 && args[len(args)-1] == "kill" {
-		return []byte("OK: killing emulator, bye bye\n"), nil
-	}
-	<-ctx.Done()
-	return nil, ctx.Err()
-}
-
-func (emu1TeardownExecutor) Start(ctx context.Context, _ string, _ ...string) error {
-	<-ctx.Done()
-	return ctx.Err()
-}
-
-// TestTeardown_EMU1_deadlineBoundsWedgedAdbDevicesPoll — AndroidEmulator.
-// Teardown's first `adb devices` poll loop MUST bound a wedged `adb
-// devices` call by teardownGracePeriod, even when the caller passes
-// context.Background().
-func TestTeardown_EMU1_deadlineBoundsWedgedAdbDevicesPoll(t *testing.T) {
-	// teardownGracePeriod is a documented package-level test seam (see the
-	// NOTE block at the top of android.go); per that contract this test
-	// MUST NOT call t.Parallel().
-	prevGrace := teardownGracePeriod
-	teardownGracePeriod = 500 * time.Millisecond
-	defer func() { teardownGracePeriod = prevGrace }()
-
-	a := NewAndroidEmulatorWithExecutor("/sdk", emu1TeardownExecutor{})
-
-	done := make(chan error, 1)
-	started := time.Now()
-	go func() {
-		done <- a.Teardown(context.Background(), 5555)
-	}()
-
-	select {
-	case <-done:
-		if elapsed := time.Since(started); elapsed > 2*time.Second {
-			t.Fatalf("EMU-1c: Teardown returned but took %s (>2s) for a %s teardownGracePeriod — deadline not enforced against a wedged `adb devices` poll", elapsed, teardownGracePeriod)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("EMU-1c: Teardown HUNG past 3s on a wedged `adb devices` poll — timeout not enforced against caller context.Background() (pre-fix behavior)")
-	}
-}
+// The former EMU-1c guard (a wedged `adb devices` poll inside
+// AndroidEmulator.Teardown) was retired with that poll: Teardown now runs no
+// adb command, which TestAndroidEmulator_Teardown_StopsOwnedLaunch asserts.
 
 // TestContainerized_EMU4_authorizeADBTempDirReapedByTeardown — every
 // WaitForBoot->authorizeADB call creates a host temp dir holding a copy

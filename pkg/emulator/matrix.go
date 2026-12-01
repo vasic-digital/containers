@@ -177,25 +177,19 @@ func (r *AndroidMatrixRunner) runOne(
 	// manifestPath is empty). This is the production wiring that the
 	// schema-stub TestRunMatrix_RoutesMissingSystemImageThroughCache_*
 	// test exercises end-to-end via runOne.
-	// Pre-boot cleanup: remove zombie qemu-system-* processes from any
-	// prior interrupted matrix run before launching the new emulator.
-	// Per clause 6.M clause 2, this replaces ad-hoc `pkill qemu-system`
-	// invocations that the Forbidden Command List would reject. Best-
-	// effort: a Cleanup error is logged to stderr but does not abort
-	// the matrix row — the subsequent Boot will discover the new
-	// emulator's serial via dynamic discovery regardless of stale
-	// processes.
+	// Pre-boot check: report qemu-system-* processes already running this
+	// AVD. They are not ours, so Cleanup signals nothing (§11.4.174).
 	if _, cleanupErr := Cleanup(ctx, avd.Name); cleanupErr != nil {
 		fmt.Fprintf(os.Stderr,
-			"[matrix] pre-boot cleanup warning for %s: %v\n",
+			"[matrix] pre-boot check for %s: %v\n",
 			avd.Name, cleanupErr,
 		)
+	} else {
+		// No process runs this AVD, so a lock file left by an interrupted
+		// run is stale. With a running process the lock stays. Best-effort:
+		// a remove failure is not fatal.
+		clearAVDLock(avd.Name)
 	}
-	// Clear any stale AVD lock file that a prior interrupted run may
-	// have left. A lock left by an unclean shutdown causes the emulator
-	// to refuse boot with "the AVD is already running". Best-effort:
-	// a remove failure is not fatal.
-	clearAVDLock(avd.Name)
 
 	if ae, ok := em.(*AndroidEmulator); ok && config.ImageManifestPath != "" {
 		if cacheErr := ae.ensureSystemImageViaCache(ctx, avd, config.ImageManifestPath); cacheErr != nil {

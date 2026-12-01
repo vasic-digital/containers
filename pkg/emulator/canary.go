@@ -166,14 +166,15 @@ func RunCanary(ctx context.Context, cfg CanaryConfig) (CanaryResult, error) {
 		return result, fmt.Errorf("create evidence dir: %w", err)
 	}
 
-	// Pre-boot cleanup: clear any zombie qemu-system-* processes so
-	// they don't hold ADB ports our new emulator wants.
-	_, _ = Cleanup(ctx, cfg.AVD.Name)
-
-	// Clear any stale AVD lock file before booting. The lock lives at
-	// $HOME/.android/avd/<name>.avd/<name>.lock on most hosts. If an
-	// interrupted previous run left it, the emulator refuses to boot.
-	clearAVDLock(cfg.AVD.Name)
+	// Pre-boot check: Cleanup signals nothing; it reports processes already
+	// running this AVD, which are not ours (§11.4.174). The AVD lock file
+	// ($HOME/.android/avd/<name>.avd/<name>.lock on most hosts) is removed
+	// only when no such process exists, so it is stale.
+	if _, cleanupErr := Cleanup(ctx, cfg.AVD.Name); cleanupErr != nil {
+		fmt.Fprintf(os.Stderr, "[canary] pre-boot check for %s: %v\n", cfg.AVD.Name, cleanupErr)
+	} else {
+		clearAVDLock(cfg.AVD.Name)
+	}
 
 	var emu Emulator
 	if cfg.Emu != nil {

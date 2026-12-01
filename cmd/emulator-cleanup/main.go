@@ -4,6 +4,9 @@
 // zombie-cleanup step. Best-effort: returns 0 even when no matches
 // were found OR some PIDs survived (the matrix runner SHOULD continue
 // regardless — the cleanup is a hygiene improvement, not a gate).
+//
+// It signals a process only with -launch-token. An AVD name alone does not
+// prove that the caller launched the process.
 package main
 
 import (
@@ -21,6 +24,7 @@ func main() {
 	verbose := flag.Bool("verbose", false, "print full CleanupReport JSON to stdout")
 	timeoutSec := flag.Int("timeout", 30, "overall timeout in seconds")
 	avd := flag.String("avd", "", "AVD name whose qemu-system-* to reap (REQUIRED per §11.4.174: an empty -avd refuses to reap, never a host-wide name match)")
+	token := flag.String("launch-token", "", "BootResult.LaunchToken of the launch to stop; without it nothing is signalled and candidates are only listed (§11.4.174)")
 	flag.Parse()
 
 	// §11.4.174: refuse a host-wide reap. Cleanup requires an ownership token
@@ -36,7 +40,13 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(*timeoutSec)*time.Second)
 	defer cancel()
 
-	report, err := emulator.Cleanup(ctx, *avd)
+	var report emulator.CleanupReport
+	var err error
+	if *token == "" {
+		report, err = emulator.Cleanup(ctx, *avd)
+	} else {
+		report, err = emulator.CleanupOwned(ctx, emulator.OwnedLaunch{AVD: *avd, Token: *token})
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "emulator-cleanup: %v\n", err)
 		// Best-effort: even on error we exit 0 so the matrix runner can proceed.

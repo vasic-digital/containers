@@ -6,6 +6,7 @@ import (
 	"os"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -15,6 +16,16 @@ type fakeProcWalker struct {
 	pids     map[int]string
 	cmdlines map[int][]string // pid -> argv (for the §11.4.174 -avd ownership gate)
 	err      error
+	unproven map[int]bool // pids whose environment lacks the launch token
+}
+
+// PidHasEnv: every fixture pid proves ownership unless listed in unproven, so
+// each test isolates the filter it names.
+func (f fakeProcWalker) PidHasEnv(pid int, _ string) bool { return !f.unproven[pid] }
+
+// reapFixture reaps the launch the fixtures describe.
+func reapFixture(avd string, w procWalker, k killer) (CleanupReport, error) {
+	return reapOwned(context.Background(), OwnedLaunch{AVD: avd, Token: "t"}, w, k, 5*time.Second)
 }
 
 func (f fakeProcWalker) PidComms() (map[int]string, error) {
@@ -53,21 +64,16 @@ func (f *fakeKiller) Signal(pid int, sig syscall.Signal) error {
 }
 
 func (f *fakeKiller) Exists(pid int) bool {
-	// Note: cleanupWithDeps calls Exists only during the SIGTERM
-	// grace-window poll, never after SIGKILL — so the post-SIGKILL
-	// branch from a prior implementation was dead code and has been
-	// removed. The Surviving-after-SIGKILL path is controlled
-	// instead by fakeKiller.Signal() return values; today Signal()
-	// always returns nil so Surviving is structurally untestable
-	// without further fake extension.
+	// SIGKILL ends the process. After only SIGTERM, aliveAfter decides. The
+	// Surviving path is covered by stubbornKiller (android_test.go).
 	sent := f.sent[pid]
 	for _, s := range sent {
 		if s == syscall.SIGKILL {
 			return false
 		}
-		if s == syscall.SIGTERM {
-			return f.aliveAfter[syscall.SIGTERM][pid]
-		}
+	}
+	if len(sent) > 0 {
+		return f.aliveAfter[syscall.SIGTERM][pid]
 	}
 	return true // never signalled — alive
 }
@@ -83,7 +89,7 @@ func TestCleanup_NoMatches(t *testing.T) {
 	}}
 	k := newFakeKiller()
 
-	report, err := cleanupWithDeps(context.Background(), "helix_api_31", w, k)
+	report, err := reapFixture("helix_api_31", w, k)
 	require.NoError(t, err)
 	assert.Empty(t, report.Found)
 	assert.Empty(t, report.TerminatedTERM)
@@ -108,7 +114,7 @@ func TestCleanup_OneMatch_TerminatesOnSIGTERM(t *testing.T) {
 	}
 	k := newFakeKiller()
 
-	report, err := cleanupWithDeps(context.Background(), "helix_api_31", w, k)
+	report, err := reapFixture("helix_api_31", w, k)
 	require.NoError(t, err)
 	assert.Equal(t, []int{7777}, report.Found)
 	assert.Equal(t, []int{7777}, report.TerminatedTERM)
@@ -141,7 +147,7 @@ func TestCleanup_StrictPrefix(t *testing.T) {
 	}
 	k := newFakeKiller()
 
-	report, err := cleanupWithDeps(context.Background(), "helix_api_31", w, k)
+	report, err := reapFixture("helix_api_31", w, k)
 	require.NoError(t, err)
 	assert.Equal(t, []int{7777}, report.Found,
 		"STRICT prefix qemu-system- MUST NOT match qemu-img or qemu (even with the -avd token)")
@@ -172,7 +178,7 @@ func TestCleanup_OwnershipScopedToOurAVD(t *testing.T) {
 		},
 	}
 	k := newFakeKiller()
-	report, err := cleanupWithDeps(context.Background(), "helix_api_31", w, k)
+	report, err := reapFixture("helix_api_31", w, k)
 	require.NoError(t, err)
 	if redMode {
 		assert.ElementsMatch(t, []int{701}, report.Found,
@@ -195,7 +201,7 @@ func TestCleanup_EmptyAVDRefusesReap(t *testing.T) {
 		},
 	}
 	k := newFakeKiller()
-	report, err := cleanupWithDeps(context.Background(), "", w, k)
+	report, err := reapFixture("", w, k)
 	require.NoError(t, err)
 	assert.Empty(t, report.Found, "empty avdName MUST refuse to reap (§11.4.174)")
 	assert.Empty(t, k.sent, "no signal may be sent when ownership cannot be established")
@@ -207,7 +213,7 @@ func TestCleanup_PropagatesProcReadErr(t *testing.T) {
 	w := fakeProcWalker{err: errors.New("permission denied")}
 	k := newFakeKiller()
 
-	_, err := cleanupWithDeps(context.Background(), "helix_api_31", w, k)
+	_, err := reapFixture("helix_api_31", w, k)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "permission denied")
 }
@@ -238,7 +244,7 @@ func TestCleanup_StragglerRequiresSIGKILL(t *testing.T) {
 	// short-circuit faster). The fake's Exists() returns true for
 	// 7777 throughout the SIGTERM-poll window, so the loop exhausts
 	// its 5-second deadline naturally. Acceptable for a unit test.
-	report, err := cleanupWithDeps(context.Background(), "helix_api_31", w, k)
+	report, err := reapFixture("helix_api_31", w, k)
 	require.NoError(t, err)
 	assert.Equal(t, []int{7777}, report.Found)
 	assert.Empty(t, report.TerminatedTERM,
@@ -337,6 +343,7 @@ func TestKillByPort_NoMatch_NoOp(t *testing.T) {
 	}
 }
 
+// KillByPort reports matches and signals nothing: a port is not ownership.
 func TestKillByPort_StrictAdjacentMatch(t *testing.T) {
 	w := fakeProcWalkerWithCmdlines{cmdlines: map[int][]string{
 		1111: {"qemu-system-x86_64", "-avd", "A1", "-port", "5554"}, // MATCH
@@ -344,18 +351,11 @@ func TestKillByPort_StrictAdjacentMatch(t *testing.T) {
 	}}
 	k := newFakeKillerByPort()
 	report, err := killByPortWithDeps(context.Background(), 5554, w, k)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if report.Matched != 1 {
-		t.Fatalf("expected Matched=1, got %d", report.Matched)
-	}
-	if len(report.Sigtermed) != 1 || report.Sigtermed[0] != 1111 {
-		t.Fatalf("expected Sigtermed=[1111], got %v", report.Sigtermed)
-	}
-	if _, signaled := k.signaled[2222]; signaled {
-		t.Fatalf("pid 2222 was signaled despite different port — safety violation")
-	}
+	require.ErrorIs(t, err, ErrOwnershipUnproven)
+	assert.Equal(t, 1, report.Matched)
+	assert.Equal(t, []int{1111}, report.Refused)
+	assert.Empty(t, report.Sigtermed)
+	assert.Empty(t, k.signaled, "KillByPort must never signal")
 }
 
 func TestKillByPort_SubstringSafety(t *testing.T) {
@@ -376,23 +376,16 @@ func TestKillByPort_SubstringSafety(t *testing.T) {
 	}
 }
 
-func TestKillByPort_RequiresSIGKILL_AfterGrace(t *testing.T) {
-	w := fakeProcWalkerWithCmdlines{cmdlines: map[int][]string{
-		7777: {"qemu-system-x86_64", "-avd", "A1", "-port", "5554"},
-	}}
-	k := newFakeKillerByPort()
-	// Make pid 7777 survive SIGTERM — forces the SIGKILL grace path.
-	// After SIGKILL, default Exists() returns false, so the process
-	// is reported as Sigkilled, not Surviving.
-	k.aliveAfter[syscall.SIGTERM] = map[int]bool{7777: true}
-	report, err := killByPortWithDeps(context.Background(), 5554, w, k)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+// Without the launch token in its environment a matching process is refused.
+func TestCleanup_UnprovenIsRefused(t *testing.T) {
+	w := fakeProcWalker{
+		pids:     map[int]string{7777: "qemu-system-x86_64"},
+		cmdlines: map[int][]string{7777: {"qemu-system-x86_64", "-avd", "helix_api_31"}},
+		unproven: map[int]bool{7777: true},
 	}
-	if report.Matched != 1 {
-		t.Fatalf("expected Matched=1, got %d", report.Matched)
-	}
-	if len(report.Sigkilled) != 1 || report.Sigkilled[0] != 7777 {
-		t.Fatalf("expected Sigkilled=[7777], got %v", report.Sigkilled)
-	}
+	k := newFakeKiller()
+	report, err := reapFixture("helix_api_31", w, k)
+	require.ErrorIs(t, err, ErrOwnershipUnproven)
+	assert.Equal(t, []int{7777}, report.Refused)
+	assert.Empty(t, k.sent)
 }
