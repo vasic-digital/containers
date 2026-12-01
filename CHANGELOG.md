@@ -19,6 +19,15 @@
   left; Cleanup reports the live pid and leaves none. The live run was on macOS
   only; Linux has unit tests only for this change.
 
+### Fixed (image artifact build: bytes depended on the local name of the base)
+- podman writes the name it resolved for the base image into the history comment
+  and the `org.opencontainers.image.base.name` annotation. On rootless podman
+  5.7.0 the same digest-pinned recipe gave two image IDs depending on whether the
+  local store also held a tag for that base. `pkg/imagebuild.Spec` gains
+  `OmitHistory` and `Annotations` (podman only) so a consumer can remove that
+  dependence. Verify with `IMAGEBUILD_REAL_BASE=<local image> go test -run
+  TestRealBaseNameIndependence -v ./pkg/imagebuild`.
+
 ### Added (image artifact build)
 - `pkg/imagebuild`: build an image from a recipe and save it to an archive, so a
   consumer can ship an image without shelling out to a runtime. `Spec.SourceDateEpoch`

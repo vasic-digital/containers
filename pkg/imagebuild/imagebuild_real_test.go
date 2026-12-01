@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -79,4 +80,82 @@ func TestRealReproducibleBuild(t *testing.T) {
 	if ids[0] != ids[1] {
 		t.Fatalf("image ID differs between two builds: %v", ids)
 	}
+}
+
+// TestRealBaseNameIndependence builds ONE recipe, naming the base by its image ID, before and after the local
+// store gets one more name for that image. podman records one of the store's names for the base in the history
+// comment and in the base.name annotation, so an unpinned image changes with the store; with the history omitted
+// and the annotation pinned it must not. The temporary tags are created and removed by this test; no existing
+// name is touched. If the unpinned control shows no difference the test is skipped: it could not have failed.
+func TestRealBaseNameIndependence(t *testing.T) {
+	base := os.Getenv("IMAGEBUILD_REAL_BASE")
+	if base == "" {
+		t.Skip("SKIP-OK: set IMAGEBUILD_REAL_BASE to a locally present image to run against a real runtime")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	rt, err := runtime.AutoDetect(ctx)
+	if err != nil {
+		t.Fatalf("no runtime: %v", err)
+	}
+	if rt.Name() != "podman" {
+		t.Skipf("SKIP-OK: podman only, got %s", rt.Name())
+	}
+	b, err := New(rt.Name(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli := func(args ...string) string {
+		stdout, stderr, code, err := (localExecutor{}).ExecuteWithStderr(ctx, rt.Name(), args...)
+		if err != nil || code != 0 {
+			t.Fatalf("%v: code=%d err=%v %s", args, code, err, stderr)
+		}
+		return strings.TrimSpace(string(stdout))
+	}
+	baseID := cli("image", "inspect", "--format", "{{.Id}}", base)
+	epoch := int64(1700000000)
+	build := func(pinned bool) string {
+		d := t.TempDir()
+		if err := os.WriteFile(filepath.Join(d, "payload"), []byte("hello\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		recipe := "FROM " + baseID + "\nCOPY --chmod=0644 payload /payload\n"
+		if err := os.WriteFile(filepath.Join(d, "Containerfile"), []byte(recipe), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		tag := "localhost/imagebuild-selftest:basename"
+		s := Spec{ContextDir: d, Containerfile: "Containerfile", Tag: tag, SourceDateEpoch: &epoch}
+		if pinned {
+			s.OmitHistory = true
+			s.Annotations = map[string]string{"org.opencontainers.image.base.name": "example.invalid/base:pinned"}
+		}
+		id, err := b.Build(ctx, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := b.Remove(ctx, tag); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	plainBefore, pinnedBefore := build(false), build(true)
+	var plainAfter, pinnedAfter []string
+	for _, name := range []string{"localhost/imagebuild-selftest:base-a", "localhost/imagebuild-selftest:base-b"} {
+		cli("tag", baseID, name)
+		t.Cleanup(func() { _ = b.Remove(context.Background(), name) })
+		plainAfter, pinnedAfter = append(plainAfter, build(false)), append(pinnedAfter, build(true))
+	}
+	t.Logf("unpinned: %s then %v", plainBefore, plainAfter)
+	t.Logf("pinned:   %s then %v", pinnedBefore, pinnedAfter)
+	for _, id := range pinnedAfter {
+		if id != pinnedBefore {
+			t.Fatalf("image ID depends on the names the store holds for the base: %s vs %s", pinnedBefore, id)
+		}
+	}
+	for _, id := range plainAfter {
+		if id != plainBefore {
+			return // the control changed with the store, so the pinned equality above is evidence
+		}
+	}
+	t.Skip("SKIP-OK: this runtime and base showed no name dependence without the settings, so nothing was proved")
 }
