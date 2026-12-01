@@ -387,9 +387,9 @@ func TestAL_RealPodman_TypedMountWorks_GlobNeverReachesEngine(t *testing.T) {
 	p := NewPodmanRuntimeWithExecutor(ce)
 	ctx := context.Background()
 
-	res, err := p.Run(ctx, "alpine:3.20", []string{"sh", "-c", "cat /mnt/d/f.txt; touch /mnt/d/w 2>&1 || echo ro-ok"},
+	res, err := p.Run(ctx, "alpine:3.20", []string{"sh", "-c", "cat /data/d/f.txt; touch /data/d/w 2>&1 || echo ro-ok"},
 		WithRunMountAllowedRoots(root),
-		WithRunMount(RunMount{Type: MountBind, Source: root, Target: "/mnt/d", ReadOnly: true}),
+		WithRunMount(RunMount{Type: MountBind, Source: root, Target: "/data/d", ReadOnly: true}),
 		WithRunExtraArgs("--pull=never"))
 	require.NoError(t, err)
 	require.Equal(t, 0, res.ExitCode, res.Stderr)
@@ -652,7 +652,7 @@ func TestR5_TmpStatePrefixesDenied(t *testing.T) {
 // F4: more credential homes.
 func TestR5_MoreHomeCredentialChildrenDenied(t *testing.T) {
 	for _, c := range []string{".config/gh", ".git-credentials", ".local/share/keyrings", ".pgpass"} {
-		d, _ := denyHostPath("/home/zz-user/"+c, "/home/zz-user")
+		d, _ := denyHostPath("/fixture/zz-user/"+c, "/fixture/zz-user")
 		assert.True(t, d, c)
 	}
 }
