@@ -48,7 +48,7 @@ func TestAndroidEmulator_Teardown_KillsByConsoleSerial(t *testing.T) {
 func TestPsWalker_PidComms_ReturnsBasenameOfMacOSPath(t *testing.T) {
 	w := psWalker{exec: &fakePsExecutor{commOutput: ("  PID COMM\n" +
 		"    1 /sbin/launchd\n" +
-		"40117 /Volumes/T7/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64-headless\n" +
+		"40117 /opt/android-sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64-headless\n" +
 		"40118 /Users/x/Android SDK/emulator/qemu/darwin-aarch64/qemu-system-aarch64\n" +
 		"  900 kworker/0:1\n" +
 		"  901 bash\n")}}

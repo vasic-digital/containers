@@ -1108,8 +1108,10 @@ func (a *AndroidEmulator) setGradleProperties(properties []string) {
 	}
 }
 
-// Teardown stops the emulator via `adb -s localhost:<port> emu kill`,
-// then waits for the emulator process to actually exit before returning.
+// Teardown stops a host-direct emulator via
+// `adb -s emulator-<consolePort> emu kill`, then waits for it to leave
+// `adb devices` before returning. port is that emulator's console or adb
+// port; it must not be the port of an unrelated network device.
 //
 // Forensic anchor (2026-05-05): `adb emu kill` returns "OK: killing
 // emulator, bye bye" almost immediately, but the underlying qemu-system
@@ -1122,7 +1124,7 @@ func (a *AndroidEmulator) setGradleProperties(properties []string) {
 // pressure that produced flakes in the API 35 row of the 5-AVD matrix
 // (whose standalone single-AVD run passed cleanly).
 //
-// Fix: after `adb emu kill`, poll `adb devices` until the localhost:<port>
+// Fix: after `adb emu kill`, poll `adb devices` until the emulator's
 // entry transitions out of "device" state (typically becomes "offline"
 // or is removed entirely). Bound the wait at 30 seconds. If the process
 // is still alive past the timeout, return an error so the matrix
@@ -1153,8 +1155,8 @@ func (a *AndroidEmulator) Teardown(ctx context.Context, port int) error {
 
 	// Poll for the emulator to actually exit. Bound by teardownGracePeriod
 	// (30s in production; tests override to keep the suite fast). "Exit"
-	// means: the localhost:<port> entry is no longer in `adb devices`
-	// output as "device" (it may briefly show "offline" while
+	// means: none of the serials in alive is in `adb devices` output
+	// as "device" (it may briefly show "offline" while
 	// disconnecting; that's fine — we treat that as gone).
 	//
 	// EMU-1 (GENY-1/CF-1 class, §11.4.108): bind every `adb devices` poll
