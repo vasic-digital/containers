@@ -221,11 +221,11 @@ func TestAL_Mounts_TypedPolicy(t *testing.T) {
 	roots := WithRunMountAllowedRoots(root)
 
 	// allowed
-	args := allowed(t, "bind in root", roots, WithRunMount(RunMount{Type: MountBind, Source: sub, Target: "/mnt/d", ReadOnly: true}))
+	args := allowed(t, "bind in root", roots, WithRunMount(RunMount{Type: MountBind, Source: sub, Target: "/data/d", ReadOnly: true}))
 	i := indexOf(args, "--mount")
 	require.GreaterOrEqual(t, i, 0)
 	rs, _ := filepath.EvalSymlinks(sub)
-	assert.Equal(t, "type=bind,source="+rs+",target=/mnt/d,readonly", args[i+1])
+	assert.Equal(t, "type=bind,source="+rs+",target=/data/d,readonly", args[i+1])
 	assert.Equal(t, -1, indexOf(args, "-v"))
 	allowed(t, "root itself", roots, m(MountBind, root))
 	allowed(t, "named volume", m(MountVolume, "myvol"))
@@ -387,9 +387,9 @@ func TestAL_RealPodman_TypedMountWorks_GlobNeverReachesEngine(t *testing.T) {
 	p := NewPodmanRuntimeWithExecutor(ce)
 	ctx := context.Background()
 
-	res, err := p.Run(ctx, "alpine:3.20", []string{"sh", "-c", "cat /mnt/d/f.txt; touch /mnt/d/w 2>&1 || echo ro-ok"},
+	res, err := p.Run(ctx, "alpine:3.20", []string{"sh", "-c", "cat /data/d/f.txt; touch /data/d/w 2>&1 || echo ro-ok"},
 		WithRunMountAllowedRoots(root),
-		WithRunMount(RunMount{Type: MountBind, Source: root, Target: "/mnt/d", ReadOnly: true}),
+		WithRunMount(RunMount{Type: MountBind, Source: root, Target: "/data/d", ReadOnly: true}),
 		WithRunExtraArgs("--pull=never"))
 	require.NoError(t, err)
 	require.Equal(t, 0, res.ExitCode, res.Stderr)
@@ -576,7 +576,7 @@ func TestR5_SymlinkedRootResolvingToHomeRefusedByRootCheck(t *testing.T) {
 // M66: every home child on the deny list is denied directly (the R4 loop
 // above is refused by the allowed-root check first and cannot isolate it).
 func TestR5_DenyHostPathCoversEveryHomeChild(t *testing.T) {
-	home := "/home/zz-user"
+	home := "/fixture/zz-user"
 	for _, c := range denyHomeChildren {
 		d := filepath.Join(home, c)
 		for _, p := range []string{d, d + "/sub"} {
@@ -652,7 +652,7 @@ func TestR5_TmpStatePrefixesDenied(t *testing.T) {
 // F4: more credential homes.
 func TestR5_MoreHomeCredentialChildrenDenied(t *testing.T) {
 	for _, c := range []string{".config/gh", ".git-credentials", ".local/share/keyrings", ".pgpass"} {
-		d, _ := denyHostPath("/home/zz-user/"+c, "/home/zz-user")
+		d, _ := denyHostPath("/fixture/zz-user/"+c, "/fixture/zz-user")
 		assert.True(t, d, c)
 	}
 }
