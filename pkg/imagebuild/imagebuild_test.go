@@ -65,7 +65,7 @@ func TestBuildArgvPull(t *testing.T) {
 		rt      string
 		missing bool
 		want    string
-	}{{"podman", false, "--pull=never"}, {"podman", true, "--pull=missing"}, {"docker", false, "--pull=false"}} {
+	}{{"podman", false, "--pull=never"}, {"podman", true, "--pull=missing"}, {"docker", true, "build --file"}} {
 		b, _ := New(c.rt, &fakeExec{})
 		args, err := b.BuildArgv(Spec{ContextDir: d, Containerfile: "Containerfile", Tag: "a:1", PullMissing: c.missing})
 		if err != nil || !strings.Contains(strings.Join(args, " "), c.want) {
@@ -85,6 +85,9 @@ func TestBuildRefusals(t *testing.T) {
 		t.Fatal(err)
 	}
 	ok := Spec{ContextDir: d, Containerfile: "Containerfile", Tag: "a:1"}
+	if err := os.Symlink("Containerfile", filepath.Join(d, "link")); err != nil {
+		t.Fatal(err)
+	}
 	for name, c := range map[string]struct {
 		rt   string
 		edit func(*Spec)
@@ -100,6 +103,9 @@ func TestBuildRefusals(t *testing.T) {
 		"bad label key":       {"podman", func(s *Spec) { s.Labels = map[string]string{"-x": "1"} }, ErrInvalidSpec},
 		"docker reproducible": {"docker", func(s *Spec) { s.SourceDateEpoch = &epoch }, ErrReproducibleUnsupported},
 		"negative epoch":      {"podman", func(s *Spec) { s.SourceDateEpoch = &neg }, ErrInvalidSpec},
+		// docker has no "do not pull" build flag (--pull=false is its default and still fetches a missing base)
+		"docker never pull":   {"docker", func(*Spec) {}, ErrPullPolicyUnsupported},
+		"recipe is a symlink": {"podman", func(s *Spec) { s.Containerfile = "link" }, ErrInvalidSpec},
 	} {
 		f := &fakeExec{}
 		b, _ := New(c.rt, f)
@@ -194,5 +200,16 @@ func TestRemove(t *testing.T) {
 	}
 	if err := b.Remove(context.Background(), "-f"); !errors.Is(err, ErrInvalidSpec) {
 		t.Fatalf("%v", err)
+	}
+}
+
+func TestBuildRefusesRecipeBehindALinkedDirectory(t *testing.T) {
+	d, outside := ctxDir(t), ctxDir(t)
+	if err := os.Symlink(outside, filepath.Join(d, "sub")); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := New("podman", &fakeExec{})
+	if _, err := b.BuildArgv(Spec{ContextDir: d, Containerfile: "sub/Containerfile", Tag: "a:1"}); !errors.Is(err, ErrInvalidSpec) {
+		t.Fatalf("a recipe outside the context was accepted: %v", err)
 	}
 }

@@ -47,6 +47,7 @@ func TestRealReproducibleBuild(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { _ = b.Remove(context.Background(), tag) }) // best effort when a step below fails
 		out := filepath.Join(d, "img.tar")
 		if err := b.Save(ctx, tag, FormatOCIArchive, out); err != nil {
 			t.Fatal(err)

@@ -14,12 +14,21 @@ import (
 // NormalizeArchive rewrites the image archive at path so that its bytes depend only on the entry names, modes,
 // link targets and contents: entries are ordered by name, every time is epoch, and owners are numeric 0.
 //
-// `podman save` writes the wall clock into the tar headers, so two saves of one image differ although every
-// blob in them is identical. No blob is touched, so image, layer and config digests are unchanged. The file is
-// replaced atomically; on any error the original is left as it was.
+// `podman save --format oci-archive` writes the wall clock into the tar headers, so two saves of one image differ
+// although every blob in them is identical (measured with podman 5.7.0, whose docker-archive output was already
+// time independent). No blob is touched, so image, layer and config digests are unchanged. The file keeps its
+// permission bits and is replaced atomically; on any error the original is left as it was. A path that is not a
+// regular file (a symbolic link) is refused.
 func NormalizeArchive(path string, epoch int64) (err error) {
 	if epoch < 0 {
 		return fmt.Errorf("%w: negative source date epoch", ErrInvalidSpec)
+	}
+	st, err := os.Lstat(path)
+	if err != nil {
+		return fmt.Errorf("imagebuild: %w", err)
+	}
+	if !st.Mode().IsRegular() {
+		return fmt.Errorf("%w: %q is not a regular file", ErrInvalidSpec, path)
 	}
 	in, err := os.Open(path)
 	if err != nil {
@@ -91,7 +100,7 @@ func NormalizeArchive(path string, epoch int64) (err error) {
 	if err = tw.Close(); err != nil {
 		return fmt.Errorf("imagebuild: %w", err)
 	}
-	if err = out.Chmod(0o644); err != nil {
+	if err = out.Chmod(st.Mode().Perm()); err != nil {
 		return fmt.Errorf("imagebuild: %w", err)
 	}
 	if err = out.Close(); err != nil {

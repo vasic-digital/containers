@@ -3,8 +3,8 @@
 // image artifact and must not shell out to a container runtime itself".
 //
 // Reproducibility is explicit and fails closed: a Spec that sets SourceDateEpoch asks for an image whose created
-// time and layer file times do not depend on the wall clock. Only podman (buildah) supports that through flags;
-// every other runtime is refused with ErrReproducibleUnsupported instead of building a time-dependent image.
+// time and layer file times do not depend on the wall clock. This package implements that for podman (buildah)
+// only; every other runtime is refused with ErrReproducibleUnsupported instead of building a time-dependent image.
 // A reproducible request does not by itself make a recipe reproducible: a RUN step that writes the clock, the
 // network or a random value into a file still changes the bytes. Prove it by building twice.
 package imagebuild
@@ -29,6 +29,8 @@ var (
 	ErrInvalidSpec = errors.New("imagebuild: invalid spec")
 	// ErrReproducibleUnsupported reports a runtime without time-independent build flags; nothing was executed.
 	ErrReproducibleUnsupported = errors.New("imagebuild: runtime cannot build a reproducible image")
+	// ErrPullPolicyUnsupported reports a runtime that cannot be told not to pull; nothing was executed.
+	ErrPullPolicyUnsupported = errors.New("imagebuild: runtime cannot be forbidden to pull a base image")
 	// ErrUnsupportedRuntime reports a runtime this package has no argv for; nothing was executed.
 	ErrUnsupportedRuntime = errors.New("imagebuild: unsupported runtime")
 )
@@ -61,8 +63,9 @@ type Spec struct {
 	Platform string
 	// SourceDateEpoch, when set, requests a reproducible build with this creation time (seconds, >= 0).
 	SourceDateEpoch *int64
-	// PullMissing lets the build fetch a missing base image. Pin the base by digest when it is used.
-	// The default never pulls.
+	// PullMissing lets the build fetch a missing base image; pin the base by digest. When it is false the build
+	// never pulls, which only podman can be told: docker's --pull is a boolean whose default already fetches a
+	// missing base, so a docker build without PullMissing is refused with ErrPullPolicyUnsupported.
 	PullMissing bool
 	// BuildArgs and Labels are passed through in key order.
 	BuildArgs map[string]string
@@ -100,8 +103,8 @@ func checkRef(ref string) error {
 	return nil
 }
 
-// BuildArgv returns the argv (without the runtime binary) for s. It is exported so that a caller can record the
-// exact command in a build manifest.
+// BuildArgv returns the argv (without the runtime binary) for s, so that a caller can record the command in a
+// build manifest. Build runs this argv plus "--iidfile <temporary file>".
 func (b *Builder) BuildArgv(s Spec) ([]string, error) {
 	ctxDir, err := filepath.Abs(s.ContextDir)
 	if err != nil || s.ContextDir == "" {
@@ -114,11 +117,23 @@ func (b *Builder) BuildArgv(s Spec) ([]string, error) {
 		return nil, fmt.Errorf("%w: containerfile must be a relative path inside the context", ErrInvalidSpec)
 	}
 	recipe := filepath.Join(ctxDir, s.Containerfile)
-	if st, err := os.Stat(recipe); err != nil || !st.Mode().IsRegular() {
-		return nil, fmt.Errorf("%w: containerfile %q not found in the context", ErrInvalidSpec, s.Containerfile)
+	if st, err := os.Lstat(recipe); err != nil || !st.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: containerfile %q is not a regular file in the context", ErrInvalidSpec, s.Containerfile)
+	}
+	// a directory on the way to the recipe may be a link too: the resolved file must still be inside the context
+	realRecipe, err1 := filepath.EvalSymlinks(recipe)
+	realCtx, err2 := filepath.EvalSymlinks(ctxDir)
+	if err1 != nil || err2 != nil {
+		return nil, fmt.Errorf("%w: containerfile cannot be resolved", ErrInvalidSpec)
+	}
+	if rel, err := filepath.Rel(realCtx, realRecipe); err != nil || !filepath.IsLocal(rel) {
+		return nil, fmt.Errorf("%w: containerfile resolves outside the context", ErrInvalidSpec)
 	}
 	if err := checkRef(s.Tag); err != nil {
 		return nil, err
+	}
+	if s.SourceDateEpoch != nil && b.runtime != "podman" {
+		return nil, fmt.Errorf("%w: %s", ErrReproducibleUnsupported, b.runtime)
 	}
 	args := []string{"build", "--file", recipe, "--tag", s.Tag}
 	if s.Platform != "" {
@@ -128,17 +143,14 @@ func (b *Builder) BuildArgv(s Spec) ([]string, error) {
 		args = append(args, "--platform", s.Platform)
 	}
 	switch {
-	case s.PullMissing && b.runtime == "podman":
+	case b.runtime == "podman" && s.PullMissing:
 		args = append(args, "--pull=missing")
 	case b.runtime == "podman":
 		args = append(args, "--pull=never")
 	case !s.PullMissing:
-		args = append(args, "--pull=false")
+		return nil, fmt.Errorf("%w: %s", ErrPullPolicyUnsupported, b.runtime)
 	}
 	if s.SourceDateEpoch != nil {
-		if b.runtime != "podman" {
-			return nil, fmt.Errorf("%w: %s", ErrReproducibleUnsupported, b.runtime)
-		}
 		if *s.SourceDateEpoch < 0 {
 			return nil, fmt.Errorf("%w: negative source date epoch", ErrInvalidSpec)
 		}

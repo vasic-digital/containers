@@ -129,3 +129,35 @@ func TestNormalizeRefusals(t *testing.T) {
 		t.Errorf("temporary files left: %v", m)
 	}
 }
+
+func TestNormalizeKeepsTheMode(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "x.tar")
+	for _, mode := range []os.FileMode{0o600, 0o640, 0o644} {
+		writeTar(t, p, []tarEntry{{name: "f", body: "1", typ: tar.TypeReg}})
+		if err := os.Chmod(p, mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := NormalizeArchive(p, 1); err != nil {
+			t.Fatal(err)
+		}
+		fi, err := os.Stat(p)
+		if err != nil || fi.Mode().Perm() != mode {
+			t.Fatalf("mode %o became %v (%v)", mode, fi.Mode().Perm(), err)
+		}
+	}
+}
+
+func TestNormalizeRefusesASymlinkedPath(t *testing.T) {
+	d := t.TempDir()
+	real, link := filepath.Join(d, "real.tar"), filepath.Join(d, "link.tar")
+	writeTar(t, real, []tarEntry{{name: "f", body: "1", typ: tar.TypeReg}})
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := NormalizeArchive(link, 1); !errors.Is(err, ErrInvalidSpec) {
+		t.Fatalf("symlinked path accepted: %v", err)
+	}
+	if fi, err := os.Lstat(link); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatal("the link was replaced")
+	}
+}
