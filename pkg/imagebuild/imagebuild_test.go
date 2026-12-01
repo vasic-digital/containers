@@ -213,3 +213,56 @@ func TestBuildRefusesRecipeBehindALinkedDirectory(t *testing.T) {
 		t.Fatalf("a recipe outside the context was accepted: %v", err)
 	}
 }
+
+func TestBuildArgvAnnotationsAndOmitHistory(t *testing.T) {
+	b, _ := New("podman", &fakeExec{})
+	d := ctxDir(t)
+	base := Spec{ContextDir: d, Containerfile: "Containerfile", Tag: "a:1"}
+	plain, err := b.BuildArgv(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(plain, " "); strings.Contains(got, "--omit-history") || strings.Contains(got, "--annotation") {
+		t.Fatalf("flags without a request: %s", got)
+	}
+	s := base
+	s.OmitHistory = true
+	s.Annotations = map[string]string{"org.example.b": "2", "org.example.a": "x=y z"}
+	args, err := b.BuildArgv(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Join(args, "|")
+	want := "|--omit-history|--annotation|org.example.a=x=y z|--annotation|org.example.b=2|" + d
+	if !strings.HasSuffix(got, want) {
+		t.Fatalf("argv\n got  %s\n want suffix %s", got, want)
+	}
+}
+
+func TestBuildArgvAnnotationsAndOmitHistoryRefusals(t *testing.T) {
+	d := ctxDir(t)
+	base := Spec{ContextDir: d, Containerfile: "Containerfile", Tag: "a:1", PullMissing: true}
+	omit, ann, badKey := base, base, base
+	omit.OmitHistory = true
+	ann.Annotations = map[string]string{"k": "v"}
+	badKey.Annotations = map[string]string{"-k": "v"}
+	podman, _ := New("podman", &fakeExec{})
+	docker, _ := New("docker", &fakeExec{})
+	if _, err := docker.BuildArgv(base); err != nil {
+		t.Fatalf("control: %v", err)
+	}
+	for _, c := range []struct {
+		name string
+		b    *Builder
+		s    Spec
+		want error
+	}{
+		{"docker omit history", docker, omit, ErrUnsupportedRuntime},
+		{"docker annotations", docker, ann, ErrUnsupportedRuntime},
+		{"bad annotation key", podman, badKey, ErrInvalidSpec},
+	} {
+		if args, err := c.b.BuildArgv(c.s); !errors.Is(err, c.want) {
+			t.Fatalf("%s: args=%v err=%v", c.name, args, err)
+		}
+	}
+}

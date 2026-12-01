@@ -7,6 +7,14 @@
 // only; every other runtime is refused with ErrReproducibleUnsupported instead of building a time-dependent image.
 // A reproducible request does not by itself make a recipe reproducible: a RUN step that writes the clock, the
 // network or a random value into a file still changes the bytes. Prove it by building twice.
+//
+// podman also records the name under which it resolved the base image in the local store, both in the history
+// comment and in the org.opencontainers.image.base.name annotation. That name depends on what else the store
+// holds (a tag added by another pull, or a digest name moved by a build of another platform), so the same recipe
+// can give different bytes on the same host. Spec.OmitHistory together with a pinned base.name entry in
+// Spec.Annotations removes that dependence.
+// The runtime also writes org.opencontainers.image.base.digest; this package leaves it as written (it did not
+// differ between the store states measured here).
 package imagebuild
 
 import (
@@ -67,9 +75,15 @@ type Spec struct {
 	// never pulls, which only podman can be told: docker's --pull is a boolean whose default already fetches a
 	// missing base, so a docker build without PullMissing is refused with ErrPullPolicyUnsupported.
 	PullMissing bool
+	// OmitHistory writes no history entries (all of them, the base image's included). podman only; any other
+	// runtime is refused with ErrUnsupportedRuntime.
+	OmitHistory bool
 	// BuildArgs and Labels are passed through in key order.
 	BuildArgs map[string]string
 	Labels    map[string]string
+	// Annotations sets image manifest annotations, in key order, replacing a value the runtime would write.
+	// podman only; any other runtime is refused with ErrUnsupportedRuntime.
+	Annotations map[string]string
 }
 
 // Builder builds and saves images with one runtime.
@@ -158,10 +172,16 @@ func (b *Builder) BuildArgv(s Spec) ([]string, error) {
 		args = append(args, "--no-cache", "--layers=false", "--identity-label=false",
 			"--source-date-epoch", strconv.FormatInt(*s.SourceDateEpoch, 10), "--rewrite-timestamp")
 	}
+	if b.runtime != "podman" && (s.OmitHistory || len(s.Annotations) > 0) {
+		return nil, fmt.Errorf("%w: %s has no argv here for omitted history or annotations", ErrUnsupportedRuntime, b.runtime)
+	}
+	if s.OmitHistory {
+		args = append(args, "--omit-history")
+	}
 	for _, kv := range []struct {
 		flag string
 		m    map[string]string
-	}{{"--build-arg", s.BuildArgs}, {"--label", s.Labels}} {
+	}{{"--build-arg", s.BuildArgs}, {"--label", s.Labels}, {"--annotation", s.Annotations}} {
 		keys := make([]string, 0, len(kv.m))
 		for k := range kv.m {
 			keys = append(keys, k)
