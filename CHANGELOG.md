@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Added (image artifact build)
+- `pkg/imagebuild`: build an image from a recipe and save it to an archive, so a
+  consumer can ship an image without shelling out to a runtime. `Spec.SourceDateEpoch`
+  asks for a time-independent build (podman only; other runtimes are refused with
+  `ErrReproducibleUnsupported`). `NormalizeArchive` rewrites an archive's tar headers
+  (entry order, times, owners), because `podman save` writes the wall clock into them
+  although every blob is identical. The default never pulls.
+- Evidence: `IMAGEBUILD_REAL_BASE=docker.io/library/alpine:3.22 go test -run Real
+  -v ./pkg/imagebuild` (rootless podman 5.7.0: equal image IDs; raw archives differ,
+  normalised archives are byte-identical); `scripts/mutation_imagebuild.sh`.
+- Not covered: docker reproducibility, and a recipe with `RUN` steps that write
+  time-dependent content.
+
 ### Added (forced container-runner selector)
 - `pkg/runtime/forced.go`: `SupportedRunners`, `ParseRunnerFlag`, `ResolveRunner`
   (flag > `CONTAINERS_RUNNER` > default), `SelectRuntime` (forced runner never
