@@ -13,6 +13,8 @@
 // holds (a tag added by another pull, or a digest name moved by a build of another platform), so the same recipe
 // can give different bytes on the same host. Spec.OmitHistory together with a pinned base.name entry in
 // Spec.Annotations removes that dependence.
+// The runtime also writes org.opencontainers.image.base.digest; this package leaves it as written (it did not
+// differ between the store states measured here).
 package imagebuild
 
 import (

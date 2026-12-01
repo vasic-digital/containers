@@ -83,10 +83,11 @@ func TestRealReproducibleBuild(t *testing.T) {
 }
 
 // TestRealBaseNameIndependence builds ONE recipe, naming the base by its image ID, before and after the local
-// store gets one more name for that image. podman records one of the store's names for the base in the history
-// comment and in the base.name annotation, so an unpinned image changes with the store; with the history omitted
-// and the annotation pinned it must not. The temporary tags are created and removed by this test; no existing
-// name is touched. If the unpinned control shows no difference the test is skipped: it could not have failed.
+// store gets more names for that image, and compares MANIFEST digests (an image ID covers only the config; the
+// annotations live in the manifest). Three variants: unpinned, history omitted only, and history omitted with the
+// base.name annotation pinned. The last must not change with the store. A control that shows no difference skips
+// the test, because the matching assertion could not have failed. The temporary names are added and removed with
+// tag and untag. A base without a name of its own is refused: removing the builds could then remove the base.
 func TestRealBaseNameIndependence(t *testing.T) {
 	base := os.Getenv("IMAGEBUILD_REAL_BASE")
 	if base == "" {
@@ -113,8 +114,16 @@ func TestRealBaseNameIndependence(t *testing.T) {
 		return strings.TrimSpace(string(stdout))
 	}
 	baseID := cli("image", "inspect", "--format", "{{.Id}}", base)
+	if cli("image", "inspect", "--format", "{{len .RepoTags}}", baseID) == "0" {
+		t.Skip("SKIP-OK: the base has no tag of its own; this test will not risk removing it")
+	}
 	epoch := int64(1700000000)
-	build := func(pinned bool) string {
+	const (
+		unpinned = iota
+		omitOnly
+		pinned
+	)
+	build := func(variant int) string {
 		d := t.TempDir()
 		if err := os.WriteFile(filepath.Join(d, "payload"), []byte("hello\n"), 0o600); err != nil {
 			t.Fatal(err)
@@ -125,37 +134,48 @@ func TestRealBaseNameIndependence(t *testing.T) {
 		}
 		tag := "localhost/imagebuild-selftest:basename"
 		s := Spec{ContextDir: d, Containerfile: "Containerfile", Tag: tag, SourceDateEpoch: &epoch}
-		if pinned {
-			s.OmitHistory = true
+		s.OmitHistory = variant != unpinned
+		if variant == pinned {
 			s.Annotations = map[string]string{"org.opencontainers.image.base.name": "example.invalid/base:pinned"}
 		}
-		id, err := b.Build(ctx, s)
-		if err != nil {
+		if _, err := b.Build(ctx, s); err != nil {
 			t.Fatal(err)
+		}
+		digest := cli("image", "inspect", "--format", "{{.Digest}}", tag)
+		if variant == pinned {
+			got := cli("image", "inspect", "--format", `{{index .Annotations "org.opencontainers.image.base.name"}}`, tag)
+			if got != "example.invalid/base:pinned" {
+				t.Fatalf("the pinned annotation did not replace the runtime's value: %q", got)
+			}
 		}
 		if err := b.Remove(ctx, tag); err != nil {
 			t.Fatal(err)
 		}
-		return id
+		return digest
 	}
-	plainBefore, pinnedBefore := build(false), build(true)
-	var plainAfter, pinnedAfter []string
+	var seen [3][]string
+	buildAll := func() {
+		for v := unpinned; v <= pinned; v++ {
+			seen[v] = append(seen[v], build(v))
+		}
+	}
+	buildAll()
 	for _, name := range []string{"localhost/imagebuild-selftest:base-a", "localhost/imagebuild-selftest:base-b"} {
 		cli("tag", baseID, name)
-		t.Cleanup(func() { _ = b.Remove(context.Background(), name) })
-		plainAfter, pinnedAfter = append(plainAfter, build(false)), append(pinnedAfter, build(true))
+		t.Cleanup(func() { // untag removes the name only, never the image
+			_, _, _, _ = (localExecutor{}).ExecuteWithStderr(context.Background(), rt.Name(), "untag", baseID, name)
+		})
+		buildAll()
 	}
-	t.Logf("unpinned: %s then %v", plainBefore, plainAfter)
-	t.Logf("pinned:   %s then %v", pinnedBefore, pinnedAfter)
-	for _, id := range pinnedAfter {
-		if id != pinnedBefore {
-			t.Fatalf("image ID depends on the names the store holds for the base: %s vs %s", pinnedBefore, id)
-		}
+	changed := func(v int) bool { return seen[v][1] != seen[v][0] || seen[v][2] != seen[v][0] }
+	t.Logf("manifest digests unpinned:     %v", seen[unpinned])
+	t.Logf("manifest digests omit history: %v", seen[omitOnly])
+	t.Logf("manifest digests pinned:       %v", seen[pinned])
+	if changed(pinned) {
+		t.Fatalf("manifest depends on the names the store holds for the base: %v", seen[pinned])
 	}
-	for _, id := range plainAfter {
-		if id != plainBefore {
-			return // the control changed with the store, so the pinned equality above is evidence
-		}
+	if !changed(unpinned) || !changed(omitOnly) {
+		t.Skipf("SKIP-OK: a control showed no name dependence (unpinned changed=%v, omit-history-only changed=%v), "+
+			"so not every part of the settings was proved necessary here", changed(unpinned), changed(omitOnly))
 	}
-	t.Skip("SKIP-OK: this runtime and base showed no name dependence without the settings, so nothing was proved")
 }
