@@ -30,6 +30,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path"
 	"strconv"
 	"strings"
 )
@@ -99,8 +100,8 @@ type psExecutor interface {
 // than walking a filesystem, so it works wherever `ps -A` works.
 //
 // Why `ps -A -o pid,comm` and `ps -A -o pid,args`:
-//   - `comm` is the basename of the executable (matches the comm field
-//     that Linux /proc/pid/comm exposes — same semantics).
+//   - `comm` names the executable. Linux /proc/pid/comm is a basename;
+//     macOS `ps` prints a full path, which PidComms reduces to a basename.
 //   - `args` is the full command line including all argv tokens (matches
 //     Linux /proc/pid/cmdline semantics — same semantics, space-delimited
 //     here vs NUL-delimited in /proc).
@@ -133,9 +134,17 @@ func (w psWalker) PidComms() (map[int]string, error) {
 		if err != nil || pid <= 0 {
 			continue // header line or non-pid
 		}
-		// comm is the second field; `ps -o comm` on macOS outputs the
-		// basename only (no path) — consistent with Linux /proc/pid/comm.
-		result[pid] = fields[1]
+		// `ps -o comm` on macOS prints the executable's full path (which
+		// may contain spaces), not the basename that Linux
+		// /proc/<pid>/comm holds. Reduce an absolute path to its
+		// basename so callers can match on the process name; any other
+		// value is kept as its first field.
+		comm := fields[1]
+		if strings.HasPrefix(comm, "/") {
+			full := strings.TrimSpace(strings.TrimPrefix(line, fields[0]))
+			comm = path.Base(full)
+		}
+		result[pid] = comm
 	}
 	return result, nil
 }

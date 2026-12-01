@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+### Fixed (host-direct Android emulator: teardown and macOS cleanup)
+- `pkg/emulator.(*AndroidEmulator).Teardown` sent `adb -s localhost:<port> emu kill`.
+  `adb emu` is a console command that adb accepts only for an
+  `emulator-<consolePort>` serial, so it exited 1 and the emulator kept
+  running. It now kills by console serial (accepting either the console or the
+  adb port) and treats that serial as "still alive" while listed as `device`.
+  The `KillByPort` fallback now receives the console port, which is what its
+  `-port <n>` match expects. That fallback checks neither the process name nor
+  the AVD name (unchanged by this fix).
+- `psWalker.PidComms`: macOS `ps -o comm` prints the executable's full path, so
+  `Cleanup` never matched `qemu-system-*` and leaked the emulator it had
+  launched (`found=[]`). Absolute paths are now reduced to their basename.
+- Both reproduced and re-verified on macOS arm64 (emulator 37.3.10, android-34
+  google_apis arm64-v8a, HVF): Teardown returns nil with no emulator process
+  left; Cleanup reports the live pid and leaves none. The live run was on macOS
+  only; Linux has unit tests only for this change.
+
 ### Added (image artifact build)
 - `pkg/imagebuild`: build an image from a recipe and save it to an archive, so a
   consumer can ship an image without shelling out to a runtime. `Spec.SourceDateEpoch`
