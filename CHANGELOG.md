@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+### Added (image artifact build)
+- `pkg/imagebuild`: build an image from a recipe and save it to an archive, so a
+  consumer can ship an image without shelling out to a runtime. `Spec.SourceDateEpoch`
+  asks for a time-independent build (podman only; other runtimes are refused with
+  `ErrReproducibleUnsupported`). `NormalizeArchive` rewrites an archive's tar headers
+  (entry order, times, owners), because `podman save --format oci-archive` writes the
+  wall clock into them although every blob is identical; it keeps the file's mode.
+  Without `PullMissing` a podman build never pulls; docker cannot be told not to pull,
+  so such a docker build is refused (`ErrPullPolicyUnsupported`).
+- Evidence: `IMAGEBUILD_REAL_BASE=docker.io/library/alpine:3.22 go test -run Real
+  -v ./pkg/imagebuild` (rootless podman 5.7.0: equal image IDs; raw archives differ,
+  normalised archives are byte-identical); `scripts/mutation_imagebuild.sh`.
+- Not covered: docker reproducibility, and a recipe with `RUN` steps that write
+  time-dependent content.
+
 ### Added (forced container-runner selector)
 - `pkg/runtime/forced.go`: `SupportedRunners`, `ParseRunnerFlag`, `ResolveRunner`
   (flag > `CONTAINERS_RUNNER` > default), `SelectRuntime` (forced runner never
