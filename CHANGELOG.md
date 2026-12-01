@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+### Fixed (host-direct Android emulator: signal only processes this run launched)
+- `KillByPort` signalled any process whose argv had `-port <n>`; `Cleanup` signalled any
+  qemu-system-* running the AVD name; `Teardown` sent `adb emu kill` to whatever held the
+  console port. None of these proves the process is ours.
+- `Boot` now puts a random launch token in the launched process's environment
+  (`BootResult.LaunchToken`). Processes are signalled only with name prefix, `-avd <name>`
+  and that token, re-checked before each signal (`CleanupOwned`, `Teardown`, `WaitForBoot`
+  and `Boot` reaps).
+- Behaviour change: `Cleanup` and `KillByPort` now only report (`Refused`,
+  `ErrOwnershipUnproven`). `Teardown` of a port this instance did not launch is refused and
+  no longer uses `adb emu kill`. `emulator-cleanup` needs `-launch-token` to signal.
+  Matrix and canary keep the AVD lock file when a process still runs that AVD.
+- Not covered here: `adb kill-server` in boot hygiene and `Containerized`; port-only kills
+  in `pkg/vm` and `pkg/cuttlefish`.
+
 ### Fixed (host-direct Android emulator: teardown and macOS cleanup)
 - `pkg/emulator.(*AndroidEmulator).Teardown` sent `adb -s localhost:<port> emu kill`.
   `adb emu` is a console command that adb accepts only for an

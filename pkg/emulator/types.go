@@ -53,6 +53,10 @@ type BootResult struct {
 	ConsolePort   int
 	ADBPort       int
 	Error         error
+	// LaunchToken identifies this launch (see ownership.go). It is what
+	// CleanupOwned needs to prove the process is ours. Empty when the
+	// executor cannot set it; such a launch is never signalled.
+	LaunchToken string
 	// BootDiag is the forensic snapshot captured when Boot() or WaitForBoot()
 	// times out. Non-nil only on timeout/error paths — never set on success.
 	// Surfaced so the matrix runner can embed it in the attestation row per
