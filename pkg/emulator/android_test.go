@@ -301,7 +301,7 @@ func TestAndroidEmulator_Teardown_InvokesAdbEmuKill(t *testing.T) {
 	require.GreaterOrEqual(t, len(exec.calls), 1)
 	first := exec.calls[0]
 	assert.Equal(t, "/sdk/platform-tools/adb", first.Name)
-	expected := []string{"-s", "localhost:5555", "emu", "kill"}
+	expected := []string{"-s", "emulator-5554", "emu", "kill"}
 	assert.Equal(t, expected, first.Args, "first call MUST be the kill")
 }
 

@@ -1128,9 +1128,24 @@ func (a *AndroidEmulator) setGradleProperties(properties []string) {
 // is still alive past the timeout, return an error so the matrix
 // runner's caller can decide whether to escalate (SIGKILL the qemu pid).
 func (a *AndroidEmulator) Teardown(ctx context.Context, port int) error {
+	// An emulator owns an even console port and the next (odd) adb port.
+	// Callers pass either one (Boot returns both; the matrix and canary
+	// runners pass ADBPort). `adb emu <cmd>` is a console command that adb
+	// accepts only for the `emulator-<consolePort>` serial: with
+	// `-s localhost:<adbPort>` it exits 1, even after `adb connect`, and
+	// the emulator keeps running.
+	console := port - port%2
+	serial := fmt.Sprintf("emulator-%d", console)
+	// "Still alive" means adb lists the console serial, or a network
+	// serial for the port passed in or for the adb port, as "device".
 	target := fmt.Sprintf("localhost:%d", port)
+	alive := map[string]bool{
+		serial:                                 true,
+		target:                                 true,
+		fmt.Sprintf("localhost:%d", console+1): true,
+	}
 	out, err := a.executor.Execute(
-		ctx, a.adbBinary(), "-s", target, "emu", "kill",
+		ctx, a.adbBinary(), "-s", serial, "emu", "kill",
 	)
 	if err != nil {
 		return fmt.Errorf("adb emu kill failed: %w; output=%s", err, out)
@@ -1160,13 +1175,8 @@ func (a *AndroidEmulator) Teardown(ctx context.Context, port int) error {
 		}
 		stillAlive := false
 		for _, line := range strings.Split(string(devicesOut), "\n") {
-			if !strings.HasPrefix(line, target) {
-				continue
-			}
 			fields := strings.Fields(line)
-			// "localhost:5555\tdevice" → still alive
-			// "localhost:5555\toffline" → transitioning, treat as gone
-			if len(fields) >= 2 && fields[1] == "device" {
+			if len(fields) >= 2 && alive[fields[0]] && fields[1] == "device" {
 				stillAlive = true
 				break
 			}
@@ -1194,14 +1204,14 @@ func (a *AndroidEmulator) Teardown(ctx context.Context, port int) error {
 	// other ports are untouched, and we surface the original
 	// "did not exit" error so the matrix runner records an honest
 	// row failure.
-	report, kerr := killByPortHook(ctx, port)
+	report, kerr := killByPortHook(ctx, console)
 	if kerr != nil {
 		// Forensic-only: log the KillByPort error but fall through
 		// to the "did not exit" return. KillByPort errors are
 		// best-effort signals, not gating ones.
 		fmt.Fprintf(os.Stderr,
 			"[teardown] KillByPort fast-path failed for port %d: %v\n",
-			port, kerr,
+			console, kerr,
 		)
 	}
 	if report.Matched == 0 {
@@ -1225,11 +1235,8 @@ func (a *AndroidEmulator) Teardown(ctx context.Context, port int) error {
 		}
 		stillAlive := false
 		for _, line := range strings.Split(string(devicesOut), "\n") {
-			if !strings.HasPrefix(line, target) {
-				continue
-			}
 			fields := strings.Fields(line)
-			if len(fields) >= 2 && fields[1] == "device" {
+			if len(fields) >= 2 && alive[fields[0]] && fields[1] == "device" {
 				stillAlive = true
 				break
 			}
