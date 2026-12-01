@@ -221,11 +221,11 @@ func TestAL_Mounts_TypedPolicy(t *testing.T) {
 	roots := WithRunMountAllowedRoots(root)
 
 	// allowed
-	args := allowed(t, "bind in root", roots, WithRunMount(RunMount{Type: MountBind, Source: sub, Target: "/data/d", ReadOnly: true}))
+	args := allowed(t, "bind in root", roots, WithRunMount(RunMount{Type: MountBind, Source: sub, Target: "/mnt/d", ReadOnly: true}))
 	i := indexOf(args, "--mount")
 	require.GreaterOrEqual(t, i, 0)
 	rs, _ := filepath.EvalSymlinks(sub)
-	assert.Equal(t, "type=bind,source="+rs+",target=/data/d,readonly", args[i+1])
+	assert.Equal(t, "type=bind,source="+rs+",target=/mnt/d,readonly", args[i+1])
 	assert.Equal(t, -1, indexOf(args, "-v"))
 	allowed(t, "root itself", roots, m(MountBind, root))
 	allowed(t, "named volume", m(MountVolume, "myvol"))
@@ -576,7 +576,7 @@ func TestR5_SymlinkedRootResolvingToHomeRefusedByRootCheck(t *testing.T) {
 // M66: every home child on the deny list is denied directly (the R4 loop
 // above is refused by the allowed-root check first and cannot isolate it).
 func TestR5_DenyHostPathCoversEveryHomeChild(t *testing.T) {
-	home := "/fixture/zz-user"
+	home := "/home/zz-user"
 	for _, c := range denyHomeChildren {
 		d := filepath.Join(home, c)
 		for _, p := range []string{d, d + "/sub"} {
