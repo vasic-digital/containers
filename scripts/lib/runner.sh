@@ -38,7 +38,12 @@
 # Env knobs: CONTAINERS_DIR (module checkout; auto-derived when this file is
 # sourced from inside it), CONTAINERS_RUNNER_BIN (prebuilt `runner` binary).
 
-_runner_lib_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -n "${ZSH_VERSION:-}" ]; then
+    _runner_self="${(%):-%x}"
+else
+    _runner_self="${BASH_SOURCE[0]}"
+fi
+_runner_lib_dir="$(cd "$(dirname "$_runner_self")" && pwd)"
 : "${CONTAINERS_DIR:=$(cd "$_runner_lib_dir/../.." && pwd)}"
 
 _runner_err() { printf 'runner: %s\n' "$*" >&2; }
