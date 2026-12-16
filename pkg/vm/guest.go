@@ -228,6 +228,7 @@ func (g *Guest) verifyDigest(ctx context.Context, guestPath, want string) error 
 
 // windowsPath normalises separators and rejects what cmd.exe double quotes
 // cannot carry literally.
+// It assumes cmd.exe is the sshd default shell (the OpenSSH default).
 func windowsPath(p string) (string, error) {
 	if p == "" || strings.ContainsAny(p, "\"%\r\n") {
 		return "", fmt.Errorf("vm: unsupported guest path %q", p)
