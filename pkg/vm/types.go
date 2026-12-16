@@ -203,7 +203,7 @@ type VMMatrixRunner interface {
 // honest row failure.
 type KillReport struct {
 	// Matched is the number of /proc entries whose argv contained the
-	// adjacent pair `-monitor`, `tcp:127.0.0.1:<port>,server,nowait`.
+	// adjacent pair `-qmp`, `tcp:127.0.0.1:<port>,server,nowait`.
 	Matched int
 	// Sigtermed lists the PIDs that received SIGTERM (every matched
 	// PID receives one).

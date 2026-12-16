@@ -15,7 +15,7 @@ import (
 // killByPortHook is the package-level seam tests use to substitute a
 // fake KillByQEMUMonitorPort implementation. Production uses
 // KillByQEMUMonitorPort below — strict adjacent-token match against
-// QEMU's `-monitor tcp:127.0.0.1:<port>,server,nowait` argv pair.
+// QEMU's `-qmp tcp:127.0.0.1:<port>,server,nowait` argv pair.
 //
 // NOTE: tests that override this MUST NOT use t.Parallel(). The
 // swap-and-restore pattern (`prev := X; X = ...; defer func() { X = prev }()`)
@@ -33,7 +33,7 @@ var teardownGracePeriod = 30 * time.Second
 //  1. QMP system_powerdown (initiates ACPI shutdown in the guest)
 //  2. wait teardownGracePeriod for QEMU process to exit
 //  3. KillByQEMUMonitorPort fast-path on the monitor port — strict-
-//     adjacent argv match against `-monitor tcp:127.0.0.1:<port>,...`.
+//     adjacent argv match against `-qmp tcp:127.0.0.1:<port>,...`.
 //     Skip-on-mismatch (Matched==0) returns the original "did not exit"
 //     error. Group B Teardown pattern.
 //
@@ -178,7 +178,7 @@ func (osVMKiller) Exists(pid int) bool {
 }
 
 // KillByQEMUMonitorPort attempts to terminate the QEMU process(es)
-// whose argv contains the adjacent pair `-monitor`,
+// whose argv contains the adjacent pair `-qmp`,
 // `tcp:127.0.0.1:<port>,server,nowait` — the exact form QEMUVM.Boot
 // emits. Used by Teardown's fast-path: when QMP shutdown fails AND
 // the grace window elapses, this function targets the specific QEMU
@@ -187,9 +187,9 @@ func (osVMKiller) Exists(pid int) bool {
 // SAFETY (THE LOAD-BEARING INVARIANT):
 //
 //   - The match is STRICT EXACT EQUALITY on the second token. A process
-//     whose argv contains "-monitor" "tcp:127.0.0.1:14444,server,nowait"
+//     whose argv contains "-qmp" "tcp:127.0.0.1:14444,server,nowait"
 //     MATCHES for monPort=14444. A process whose argv contains
-//     "-monitor" "tcp:127.0.0.1:114444,server,nowait" does NOT match
+//     "-qmp" "tcp:127.0.0.1:114444,server,nowait" does NOT match
 //     for monPort=14444 — the substring "14444" inside "114444" is
 //     irrelevant; tokenization is exact.
 //   - On Matched=0, KillByQEMUMonitorPort is a complete no-op. No
@@ -198,7 +198,7 @@ func (osVMKiller) Exists(pid int) bool {
 //
 // pkg/emulator.KillByPort cannot be reused here: that function matches
 // `-port <N>` adjacent argv, which QEMU's argv as assembled in
-// pkg/vm/qemu.go does NOT contain (QEMU emits `-monitor` and `-netdev`
+// pkg/vm/qemu.go does NOT contain (QEMU emits `-qmp` and `-netdev`
 // instead). Using KillByPort against real QEMU would always yield
 // Matched=0 and Teardown would never short-circuit a stuck VM.
 //
@@ -231,7 +231,7 @@ func killByQEMUMonitorPortWithDeps(
 	target := fmt.Sprintf("tcp:127.0.0.1:%d,server,nowait", monPort)
 	for pid, argv := range cmdlines {
 		// STRICT adjacent-token + STRICT EXACT EQUALITY match. Walk
-		// argv looking for the literal token "-monitor" immediately
+		// argv looking for the literal token "-qmp" immediately
 		// followed by the EXACT target string. Substring matches are
 		// intentionally NOT honoured — the substring would let port
 		// 14444 collide with port 114444 and other ports containing
@@ -239,7 +239,7 @@ func killByQEMUMonitorPortWithDeps(
 		// API exists to prevent.
 		matched := false
 		for i := 0; i < len(argv)-1; i++ {
-			if argv[i] == "-monitor" && argv[i+1] == target {
+			if argv[i] == "-qmp" && argv[i+1] == target {
 				matched = true
 				break
 			}
