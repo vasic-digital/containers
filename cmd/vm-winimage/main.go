@@ -10,6 +10,11 @@
 // The Administrator password is generated into a 0600 file (default
 // <dir>/admin.pw) and is never printed or placed on a command line.
 //
+// install generates the guest's SSH host key, puts it on the answer media and
+// records the public half in <dir>/ssh_host_ed25519_key.pub; every login
+// accepts only that key, so a golden image without the file must be
+// reinstalled.
+//
 // Exit codes:
 //
 //	0 — everything ran and every script exited 0
@@ -108,15 +113,30 @@ func screenshot(ctx context.Context, inst *vm.Instance, dir, name string) {
 	log.Printf("screenshot: %s", p)
 }
 
+// During setup the guest's sshd may briefly run with a key of its own, so an
+// install tolerates some mismatches; no password is sent on any of them.
+const installMismatches = 10
+
 // waitLogin waits for SSH login, taking periodic screenshots; it fails as
-// soon as the machine exits.
-func waitLogin(ctx context.Context, inst *vm.Instance, g *vm.Guest, shots string) error {
+// soon as the machine exits, or after maxMismatch consecutive host key
+// mismatches.
+func waitLogin(ctx context.Context, inst *vm.Instance, g *vm.Guest, shots string, maxMismatch int) error {
+	mismatches := 0
 	start := time.Now()
 	lastShot := start
 	for n := 0; ; {
-		if err := g.Connect(ctx, 20*time.Second); err == nil {
+		err := g.Connect(ctx, 20*time.Second)
+		if err == nil {
 			log.Printf("guest login ok after %s", time.Since(start).Round(time.Second))
 			return nil
+		}
+		if errors.Is(err, vm.ErrHostKeyMismatch) {
+			log.Print(err)
+			if mismatches++; mismatches >= maxMismatch {
+				return err
+			}
+		} else {
+			mismatches = 0
 		}
 		select {
 		case <-inst.Done():
@@ -202,18 +222,25 @@ func install(args []string) (int, error) {
 	ctx, cancel := runContext(m.timeout)
 	defer cancel()
 
-	media := filepath.Join(abs, "unattend.iso")
-	_ = os.Remove(media)
-	answer := unattend.Windows{ComputerName: *name, ImageIndex: *index, AdminPassword: pw}
-	if err := answer.WriteMedia(ctx, media); err != nil {
-		return 2, err
-	}
-	defer func() { _ = os.Remove(media) }() // holds the password
-
 	disk := filepath.Join(abs, "golden.qcow2")
 	if err := vm.CreateDisk(ctx, disk, *diskGB); err != nil {
 		return 2, err
 	}
+	// After CreateDisk, which refuses an existing image: its pin stays intact.
+	hostKeyFile := filepath.Join(abs, vm.HostKeyFileName)
+	hostKey, err := vm.GenerateHostKey(hostKeyFile)
+	if err != nil {
+		return 2, err
+	}
+
+	media := filepath.Join(abs, "unattend.iso")
+	_ = os.Remove(media)
+	answer := unattend.Windows{ComputerName: *name, ImageIndex: *index, AdminPassword: pw, HostKey: hostKey}
+	if err := answer.WriteMedia(ctx, media); err != nil {
+		return 2, err
+	}
+	defer func() { _ = os.Remove(media) }() // holds the password and host key
+
 	port, err := freePort()
 	if err != nil {
 		return 2, err
@@ -237,12 +264,12 @@ func install(args []string) (int, error) {
 	}
 	screenshot(ctx, inst, m.shots, "boot")
 
-	g, err := vm.NewGuest(vm.GuestConfig{OS: vm.GuestWindows, User: "Administrator", PasswordFile: m.pwFile, Port: port})
+	g, err := vm.NewGuest(vm.GuestConfig{OS: vm.GuestWindows, User: "Administrator", PasswordFile: m.pwFile, HostKeyFile: hostKeyFile, Port: port})
 	if err != nil {
 		return 2, err
 	}
 	defer g.Close()
-	if err := waitLogin(ctx, inst, g, m.shots); err != nil {
+	if err := waitLogin(ctx, inst, g, m.shots, installMismatches); err != nil {
 		return 2, err
 	}
 	for {
@@ -307,6 +334,10 @@ func session(args []string) (int, error) {
 	if err != nil {
 		return 2, err
 	}
+	hostKeyFile := filepath.Join(gdir, vm.HostKeyFileName)
+	if _, err := vm.ReadHostKeyFile(hostKeyFile); err != nil {
+		return 2, err
+	}
 	for _, d := range []string{*work, m.sockDir, m.shots} {
 		if d != "" {
 			if err := os.MkdirAll(d, 0o700); err != nil {
@@ -341,12 +372,12 @@ func session(args []string) (int, error) {
 	}
 	defer func() { _ = inst.Stop(context.Background(), time.Minute) }()
 	log.Printf("qemu pid %d, ssh forward 127.0.0.1:%d", inst.PID(), port)
-	g, err := vm.NewGuest(vm.GuestConfig{OS: vm.GuestWindows, User: "Administrator", PasswordFile: m.pwFile, Port: port})
+	g, err := vm.NewGuest(vm.GuestConfig{OS: vm.GuestWindows, User: "Administrator", PasswordFile: m.pwFile, HostKeyFile: hostKeyFile, Port: port})
 	if err != nil {
 		return 2, err
 	}
 	defer g.Close()
-	if err := waitLogin(ctx, inst, g, m.shots); err != nil {
+	if err := waitLogin(ctx, inst, g, m.shots, 1); err != nil {
 		return 2, err
 	}
 	for _, u := range uploads {

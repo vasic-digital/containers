@@ -43,6 +43,9 @@ type GuestConfig struct {
 	// by group or others.
 	PasswordFile string
 	KeyPath      string // private key; takes precedence over PasswordFile
+	// HostKeyFile holds the guest's pinned SSH host public key (required);
+	// see GenerateHostKey.
+	HostKeyFile string
 	Port         int    // loopback host port forwarded to guest:22
 }
 
@@ -61,7 +64,12 @@ func NewGuest(cfg GuestConfig) (*Guest, error) {
 	if cfg.User == "" || cfg.Port < 1 {
 		return nil, fmt.Errorf("vm: guest needs User and Port")
 	}
+	hostKey, err := ReadHostKeyFile(cfg.HostKeyFile)
+	if err != nil {
+		return nil, err
+	}
 	c := newRealSSHClient(cfg.User, cfg.KeyPath)
+	c.hostKey = hostKey
 	if cfg.PasswordFile != "" {
 		pw, err := ReadPasswordFile(cfg.PasswordFile)
 		if err != nil {
@@ -103,11 +111,12 @@ func (g *Guest) Connect(ctx context.Context, timeout time.Duration) error {
 
 // WaitForLogin retries Connect every interval until it succeeds or ctx ends.
 // Keep interval generous: repeated failed logins can lock an account.
+// A host key mismatch ends the wait at once.
 func (g *Guest) WaitForLogin(ctx context.Context, interval time.Duration) error {
 	for {
 		err := g.Connect(ctx, 20*time.Second)
-		if err == nil {
-			return nil
+		if err == nil || errors.Is(err, ErrHostKeyMismatch) {
+			return err
 		}
 		select {
 		case <-ctx.Done():

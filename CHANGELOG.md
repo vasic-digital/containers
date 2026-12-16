@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Security (`pkg/vm`: Windows guest SSH host key is pinned)
+- `Guest` accepted any host key and sent the password over it. `GuestConfig.HostKeyFile` is now
+  required; a missing or different key fails closed (`ErrHostKeyMismatch`), before authentication.
+- `vm-winimage install` generates the guest's ed25519 host key, provisions it through the answer
+  media and records `<dir>/ssh_host_ed25519_key.pub` (0600).
+- Golden images built earlier have no pin and must be reinstalled.
+- The unpinned `QEMUVM` client refuses to send a non-empty password; it still accepts any key.
+
 ### Added (`pkg/vm`: UEFI/TPM machines and Windows guests)
 - `MachineSpec`/`StartMachine`: q35, UEFI pflash (Secure Boot), swtpm TPM 2.0, nvme/virtio/sata
   disks, CD-ROMs, loopback port forwards, optional network restriction, QMP over a unix socket

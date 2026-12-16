@@ -26,6 +26,10 @@ type Windows struct {
 	// AdminPassword is written only into the answer media (obfuscated, not
 	// encrypted): treat that media as a secret and delete it after install.
 	AdminPassword string
+	// HostKey, when set, is the private ed25519 SSH host key (OpenSSH format)
+	// that setup.ps1 installs, so the host can pin its public half. It is
+	// carried in the answer media only; treat that media as a secret.
+	HostKey []byte
 	// ExtraSetup is PowerShell appended to setup.ps1; it runs as SYSTEM in
 	// the specialize pass, before the first logon.
 	ExtraSetup string
@@ -159,17 +163,39 @@ func (w Windows) Autounattend() ([]byte, error) {
 	return out.Bytes(), nil
 }
 
+// hostKeyMediaName is the host key's file name on the media and in the guest.
+const hostKeyMediaName = "ssh_host_ed25519_key"
+
+// hostKeySetup replaces the generated ed25519 host key. The first start makes
+// sshd create ProgramData\ssh with the ACL it insists on; the key file must be
+// readable by SYSTEM and Administrators only. If a step fails the guest keeps
+// another key and the host refuses to log in.
+var hostKeySetup = []string{
+	"Start-Service -Name sshd",
+	"Stop-Service -Name sshd",
+	"$k=Join-Path $env:ProgramData 'ssh\\" + hostKeyMediaName + "'",
+	"Copy-Item -LiteralPath (Join-Path $PSScriptRoot '" + hostKeyMediaName + "') -Destination $k -Force",
+	"attrib.exe -R $k",
+	"icacls.exe $k /inheritance:r /grant '*S-1-5-18:F' '*S-1-5-32-544:F'",
+	"Remove-Item -LiteralPath \"$k.pub\" -Force -ErrorAction SilentlyContinue",
+}
+
 // SetupScript renders setup.ps1.
 func (w Windows) SetupScript() string {
 	lines := []string{
 		"$ErrorActionPreference='Continue'",
 		"Start-Transcript -Path C:\\unattend-setup.log",
 		"Set-Service -Name sshd -StartupType Automatic",
+	}
+	if len(w.HostKey) > 0 {
+		lines = append(lines, hostKeySetup...)
+	}
+	lines = append(lines,
 		"Start-Service -Name sshd",
 		"New-NetFirewallRule -Name unattend-sshd -DisplayName 'OpenSSH (unattended)' -Direction Inbound -Protocol TCP -LocalPort 22 -Action Allow -Profile Any",
 		w.ExtraSetup,
 		"Stop-Transcript",
-	}
+	)
 	return strings.Join(lines, "\r\n") + "\r\n"
 }
 
@@ -185,7 +211,11 @@ func (w Windows) WriteMedia(ctx context.Context, isoPath string) error {
 		return fmt.Errorf("unattend: staging: %w", err)
 	}
 	defer func() { _ = os.RemoveAll(staging) }()
-	for name, data := range map[string][]byte{"autounattend.xml": answer, "setup.ps1": []byte(w.SetupScript())} {
+	files := map[string][]byte{"autounattend.xml": answer, "setup.ps1": []byte(w.SetupScript())}
+	if len(w.HostKey) > 0 {
+		files[hostKeyMediaName] = w.HostKey
+	}
+	for name, data := range files {
 		if err := os.WriteFile(filepath.Join(staging, name), data, 0o600); err != nil {
 			return fmt.Errorf("unattend: staging: %w", err)
 		}

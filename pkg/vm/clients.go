@@ -85,6 +85,9 @@ type realSSHClient struct {
 	keyPath string // optional; empty means "fall back to empty-password auth"
 	// password is used when keyPath is empty (set by Guest; never logged).
 	password string
+	// hostKey is the pinned server key. Unpinned (QEMUVM) clients accept any
+	// key but refuse to send a password.
+	hostKey ssh.PublicKey
 	// quote quotes a path for the guest's shell; nil means POSIX quoting.
 	quote  func(string) string
 	client *ssh.Client
@@ -130,6 +133,9 @@ func (r *realSSHClient) Authenticate(ctx context.Context, port int, timeout time
 		}
 		auths = []ssh.AuthMethod{ssh.PublicKeys(signer)}
 	} else {
+		if r.password != "" && r.hostKey == nil {
+			return fmt.Errorf("realSSHClient.Authenticate: refusing to send a password: no pinned host key")
+		}
 		auths = []ssh.AuthMethod{ssh.Password(r.password)}
 	}
 	cfg := &ssh.ClientConfig{
@@ -137,6 +143,9 @@ func (r *realSSHClient) Authenticate(ctx context.Context, port int, timeout time
 		Auth:            auths,
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
 		Timeout:         timeout,
+	}
+	if r.hostKey != nil {
+		pinHostKey(cfg, r.hostKey)
 	}
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 	conn, err := net.DialTimeout("tcp", addr, timeout)
@@ -152,7 +161,7 @@ func (r *realSSHClient) Authenticate(ctx context.Context, port int, timeout time
 	c, ch, reqs, err := ssh.NewClientConn(conn, addr, cfg)
 	if err != nil {
 		_ = conn.Close()
-		return fmt.Errorf("realSSHClient.Authenticate: ssh handshake: %w", err)
+		return fmt.Errorf("realSSHClient.Authenticate: ssh handshake: %w", hostKeyError(err))
 	}
 	if err := conn.SetDeadline(time.Time{}); err != nil {
 		_ = c.Close()

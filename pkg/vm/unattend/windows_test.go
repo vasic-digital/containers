@@ -91,3 +91,27 @@ func TestWriteMedia_ISOIsPrivateAndStagingRemoved(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, entries, 1, "staging directory holding the password must be removed")
 }
+
+func TestSetupScript_InstallsHostKeyFromMedia(t *testing.T) {
+	c := cfg()
+	assert.NotContains(t, c.SetupScript(), "ssh_host_ed25519_key")
+	c.HostKey = []byte("PRIVATE-MATERIAL")
+	s := c.SetupScript()
+	for _, want := range []string{"Join-Path $PSScriptRoot 'ssh_host_ed25519_key'", "/inheritance:r", "*S-1-5-18:F", "*S-1-5-32-544:F"} {
+		assert.Contains(t, s, want)
+	}
+	// The key never enters the script, which PowerShell may log.
+	assert.NotContains(t, s, "PRIVATE-MATERIAL")
+	assert.Less(t, strings.Index(s, "Copy-Item"), strings.LastIndex(s, "Start-Service -Name sshd"))
+	assert.Less(t, strings.LastIndex(s, "Start-Service -Name sshd"), strings.Index(s, "New-NetFirewallRule"))
+}
+
+func TestWriteMedia_CarriesHostKey(t *testing.T) {
+	c := cfg()
+	c.HostKey = []byte("PRIVATE-MATERIAL")
+	iso := filepath.Join(t.TempDir(), "cfg.iso")
+	require.NoError(t, c.WriteMedia(context.Background(), iso))
+	b, err := os.ReadFile(iso)
+	require.NoError(t, err)
+	assert.Contains(t, string(b), "PRIVATE-MATERIAL")
+}
