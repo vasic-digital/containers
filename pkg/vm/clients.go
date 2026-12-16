@@ -83,7 +83,9 @@ func newRealSSHClient(user, keyPath string) *realSSHClient {
 type realSSHClient struct {
 	user    string
 	keyPath string // optional; empty means "fall back to empty-password auth"
-	client  *ssh.Client
+	// password is used when keyPath is empty (set by Guest; never logged).
+	password string
+	client   *ssh.Client
 }
 
 // WaitForListener does a plain TCP probe of 127.0.0.1:<port> with the
@@ -126,7 +128,7 @@ func (r *realSSHClient) Authenticate(ctx context.Context, port int, timeout time
 		}
 		auths = []ssh.AuthMethod{ssh.PublicKeys(signer)}
 	} else {
-		auths = []ssh.AuthMethod{ssh.Password("")}
+		auths = []ssh.AuthMethod{ssh.Password(r.password)}
 	}
 	cfg := &ssh.ClientConfig{
 		User:            r.user,

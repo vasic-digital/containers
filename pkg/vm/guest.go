@@ -1,0 +1,276 @@
+package vm
+
+// Guest is an SSH client for a machine reached through a loopback port
+// forward. Linux guests use the POSIX/SCP client QEMUVM uses; Windows guests
+// (OpenSSH Server) use PowerShell. Scripts and file bytes travel on stdin,
+// credentials come from files, nothing secret reaches a command line.
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+	"unicode/utf16"
+
+	"golang.org/x/crypto/ssh"
+)
+
+// GuestOS selects how commands and transfers are expressed in the guest.
+type GuestOS string
+
+// Supported guest operating systems.
+const (
+	GuestLinux   GuestOS = "linux"
+	GuestWindows GuestOS = "windows"
+)
+
+// GuestConfig describes how to reach a guest.
+type GuestConfig struct {
+	OS   GuestOS
+	User string
+	// PasswordFile holds the password (first line); it must not be readable
+	// by group or others.
+	PasswordFile string
+	KeyPath      string // private key; takes precedence over PasswordFile
+	Port         int    // loopback host port forwarded to guest:22
+}
+
+// Guest is a connected (after Connect) SSH session factory. It is not safe
+// for concurrent use.
+type Guest struct {
+	cfg GuestConfig
+	ssh *realSSHClient
+}
+
+// NewGuest validates cfg and loads the password.
+func NewGuest(cfg GuestConfig) (*Guest, error) {
+	if cfg.OS != GuestLinux && cfg.OS != GuestWindows {
+		return nil, fmt.Errorf("vm: unknown guest OS %q", cfg.OS)
+	}
+	if cfg.User == "" || cfg.Port < 1 {
+		return nil, fmt.Errorf("vm: guest needs User and Port")
+	}
+	c := newRealSSHClient(cfg.User, cfg.KeyPath)
+	if cfg.PasswordFile != "" {
+		pw, err := ReadPasswordFile(cfg.PasswordFile)
+		if err != nil {
+			return nil, err
+		}
+		c.password = pw
+	}
+	return &Guest{cfg: cfg, ssh: c}, nil
+}
+
+// ReadPasswordFile returns the first line of a private password file.
+func ReadPasswordFile(path string) (string, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return "", fmt.Errorf("vm: password file: %w", err)
+	}
+	if st.Mode().Perm()&0o077 != 0 {
+		return "", fmt.Errorf("vm: password file %s is readable by others (mode %o)", path, st.Mode().Perm())
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("vm: password file: %w", err)
+	}
+	line, _, _ := strings.Cut(string(b), "\n")
+	line = strings.TrimSuffix(line, "\r")
+	if line == "" {
+		return "", fmt.Errorf("vm: password file %s is empty", path)
+	}
+	return line, nil
+}
+
+// Connect performs the SSH handshake and authentication once.
+func (g *Guest) Connect(ctx context.Context, timeout time.Duration) error {
+	return g.ssh.Authenticate(ctx, g.cfg.Port, timeout)
+}
+
+// WaitForLogin retries Connect every interval until it succeeds or ctx ends.
+// Keep interval generous: repeated failed logins can lock an account.
+func (g *Guest) WaitForLogin(ctx context.Context, interval time.Duration) error {
+	for {
+		err := g.Connect(ctx, 20*time.Second)
+		if err == nil {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("vm: guest login: %w (last: %v)", ctx.Err(), err)
+		case <-time.After(interval):
+		}
+	}
+}
+
+// Close releases the connection.
+func (g *Guest) Close() error { return g.ssh.Close() }
+
+// Run executes a POSIX (Linux) or PowerShell (Windows) script.
+func (g *Guest) Run(ctx context.Context, script string, env map[string]string, timeout time.Duration) (string, string, int, error) {
+	if g.cfg.OS == GuestLinux {
+		return g.ssh.Run(ctx, script, env, timeout)
+	}
+	prefix, err := psEnv(env)
+	if err != nil {
+		return "", "", -1, err
+	}
+	var stdout, stderr bytes.Buffer
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	code, err := g.stream(ctx, psCommand(psRunStdin), strings.NewReader(prefix+script), &stdout, &stderr)
+	return stdout.String(), stderr.String(), code, err
+}
+
+// Upload copies a host file into the guest.
+func (g *Guest) Upload(ctx context.Context, hostPath, guestPath string) error {
+	if g.cfg.OS == GuestLinux {
+		return g.ssh.Upload(ctx, hostPath, guestPath)
+	}
+	f, err := os.Open(hostPath)
+	if err != nil {
+		return fmt.Errorf("vm: upload: %w", err)
+	}
+	defer f.Close()
+	sum := sha256.New()
+	size, err := io.Copy(sum, f)
+	if err != nil {
+		return fmt.Errorf("vm: upload: %w", err)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("vm: upload: %w", err)
+	}
+	want := fmt.Sprintf("%d %X", size, sum.Sum(nil))
+	script := psPreamble + "$p=" + psQuote(guestPath) + "\n" +
+		"$d=[IO.Path]::GetDirectoryName($p); if($d){[void][IO.Directory]::CreateDirectory($d)}\n" +
+		"$i=[Console]::OpenStandardInput(); $o=[IO.File]::Create($p)\n" +
+		"try{$i.CopyTo($o)}finally{$o.Close()}\n" +
+		"$s=[IO.File]::OpenRead($p)\n" +
+		"try{$h=[Security.Cryptography.SHA256]::Create().ComputeHash($s);$n=$s.Length}finally{$s.Close()}\n" +
+		"[Console]::Out.WriteLine(\"$n \"+[BitConverter]::ToString($h).Replace('-',''))"
+	var stdout, stderr bytes.Buffer
+	code, err := g.stream(ctx, psCommand(script), f, &stdout, &stderr)
+	if err != nil || code != 0 {
+		return fmt.Errorf("vm: upload %s: exit=%d err=%v stderr=%s", guestPath, code, err, truncate(stderr.String(), 1024))
+	}
+	if got := strings.TrimSpace(stdout.String()); got != want {
+		return fmt.Errorf("vm: upload %s: length/sha256 mismatch: guest %q, host %q", guestPath, got, want)
+	}
+	return nil
+}
+
+// Download copies a guest file to the host; no file is left on failure.
+func (g *Guest) Download(ctx context.Context, guestPath, hostPath string) error {
+	if g.cfg.OS == GuestLinux {
+		return g.ssh.Download(ctx, guestPath, hostPath)
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(hostPath), ".download-*")
+	if err != nil {
+		return fmt.Errorf("vm: download: %w", err)
+	}
+	defer func() { _ = os.Remove(tmp.Name()) }()
+	script := psPreamble + "$f=[IO.File]::OpenRead(" + psQuote(guestPath) + ")\n" +
+		"$o=[Console]::OpenStandardOutput()\n" +
+		"try{$f.CopyTo($o); $o.Flush()}finally{$f.Close()}"
+	var stderr bytes.Buffer
+	code, err := g.stream(ctx, psCommand(script), nil, tmp, &stderr)
+	closeErr := tmp.Close()
+	if err != nil || code != 0 || closeErr != nil {
+		return fmt.Errorf("vm: download %s: exit=%d err=%v stderr=%s", guestPath, code, err, truncate(stderr.String(), 1024))
+	}
+	return os.Rename(tmp.Name(), hostPath)
+}
+
+// stream runs command with the given stdio, bounded by ctx.
+func (g *Guest) stream(ctx context.Context, command string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+	if g.ssh.client == nil {
+		return -1, fmt.Errorf("vm: guest not connected; call Connect first")
+	}
+	session, err := g.ssh.client.NewSession()
+	if err != nil {
+		return -1, fmt.Errorf("vm: new session: %w", err)
+	}
+	defer session.Close()
+	if stdin == nil {
+		stdin = bytes.NewReader(nil)
+	}
+	session.Stdin, session.Stdout, session.Stderr = stdin, stdout, stderr
+	done := make(chan error, 1)
+	go func() { done <- session.Run(command) }()
+	select {
+	case err = <-done:
+	case <-ctx.Done():
+		_ = session.Signal(ssh.SIGKILL)
+		_ = session.Close()
+		<-done // the copy goroutines must finish before the caller reads buffers
+		return -1, fmt.Errorf("vm: guest command: %w", ctx.Err())
+	}
+	if exitErr, ok := err.(*ssh.ExitError); ok {
+		return exitErr.ExitStatus(), nil
+	}
+	if err != nil {
+		return -1, fmt.Errorf("vm: guest command: %w", err)
+	}
+	return 0, nil
+}
+
+const psPreamble = "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'\n"
+
+// psRunStdin reads the whole script from stdin so its length is unlimited.
+const psRunStdin = psPreamble +
+	"[Console]::OutputEncoding=New-Object Text.UTF8Encoding $false\n" +
+	"$s=(New-Object IO.StreamReader([Console]::OpenStandardInput(),[Text.Encoding]::UTF8)).ReadToEnd()\n" +
+	"& ([ScriptBlock]::Create($s))\n" +
+	"if($LASTEXITCODE){exit $LASTEXITCODE}"
+
+func psCommand(script string) string {
+	u := utf16.Encode([]rune(script))
+	raw := make([]byte, 0, 2*len(u))
+	for _, v := range u {
+		raw = append(raw, byte(v), byte(v>>8))
+	}
+	return "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " +
+		base64.StdEncoding.EncodeToString(raw)
+}
+
+// psQuote makes a PowerShell single-quoted literal. PowerShell also treats the
+// typographic quotes U+2018..U+201B as single quotes, so those are doubled too.
+func psQuote(s string) string {
+	var b strings.Builder
+	b.WriteByte('\'')
+	for _, r := range s {
+		switch r {
+		case '\'', '‘', '’', '‚', '‛':
+			b.WriteRune(r)
+		}
+		b.WriteRune(r)
+	}
+	b.WriteByte('\'')
+	return b.String()
+}
+
+var envName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+func psEnv(env map[string]string) (string, error) {
+	keys := make([]string, 0, len(env))
+	for k := range env {
+		if !envName.MatchString(k) {
+			return "", fmt.Errorf("vm: invalid environment variable name %q", k)
+		}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	for _, k := range keys {
+		fmt.Fprintf(&b, "$env:%s = %s\n", k, psQuote(env[k]))
+	}
+	return b.String(), nil
+}
