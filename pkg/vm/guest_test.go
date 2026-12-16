@@ -54,29 +54,6 @@ func decodePS(t *testing.T, cmd string) string {
 	return string(utf16.Decode(u))
 }
 
-type sshCapture struct {
-	mu    sync.Mutex
-	cmd   string
-	stdin []byte
-}
-
-func captureServer(t *testing.T, c *sshCapture, reply []byte, code uint32) int {
-	t.Helper()
-	return startSSHServer(t, sshServerOpts{sessionHandler: func(t *testing.T, ch ssh.Channel, reqs <-chan *ssh.Request) {
-		cmd, ok := readExecCommand(reqs)
-		if !ok {
-			return
-		}
-		in, _ := io.ReadAll(ch)
-		c.mu.Lock()
-		c.cmd, c.stdin = cmd, in
-		c.mu.Unlock()
-		_, _ = ch.Write(reply)
-		sendExitStatus(ch, code)
-		_ = ch.Close()
-	}})
-}
-
 func winGuest(t *testing.T, port int) *Guest {
 	t.Helper()
 	g, err := NewGuest(GuestConfig{OS: GuestWindows, User: "Administrator", PasswordFile: pwFile(t, 0o600), Port: port})
@@ -88,21 +65,27 @@ func winGuest(t *testing.T, port int) *Guest {
 	return g
 }
 
-func TestGuestRun_WindowsSendsScriptOnStdinNotArgv(t *testing.T) {
-	c := &sshCapture{}
-	g := winGuest(t, captureServer(t, c, []byte("out"), 3))
-	stdout, _, code, err := g.Run(context.Background(), "Write-Output hi", map[string]string{"A": "it's ‘q’"}, 5*time.Second)
+// Windows OpenSSH stalled when PowerShell read more than 4 KiB of stdin, so
+// scripts travel as files.
+func TestGuestRun_WindowsSendsScriptAsFileNotStdinOrArgv(t *testing.T) {
+	w := &winServer{exit: 3, output: "out"}
+	g := winGuest(t, w.start(t))
+	body := "Write-Output hi\n#" + strings.Repeat("x", 100<<10)
+	stdout, _, code, err := g.Run(context.Background(), body, map[string]string{"A": "it's ‘q’"}, 5*time.Second)
 	require.NoError(t, err)
-	assert.Equal(t, "out", stdout)
+	assert.Equal(t, "out", strings.TrimSpace(stdout))
 	assert.Equal(t, 3, code)
-	assert.True(t, strings.HasPrefix(c.cmd, "powershell -NoProfile -NonInteractive"))
-	assert.NotContains(t, c.cmd, "Write-Output")
-	assert.Contains(t, decodePS(t, c.cmd), "[Console]::OpenStandardInput")
-	assert.Equal(t, "$env:A = 'it''s ‘‘q’’'\nWrite-Output hi", string(c.stdin))
+	require.Len(t, w.scripts, 1)
+	assert.Equal(t, "$env:A = 'it''s ‘‘q’’'\n"+body, w.scripts[0])
+	assert.Empty(t, w.stdin, "nothing may be sent on PowerShell's stdin")
+	last := w.commands[len(w.commands)-1]
+	assert.True(t, strings.HasPrefix(last, "powershell -NoProfile -NonInteractive"))
+	assert.NotContains(t, last, "Write-Output")
+	assert.Contains(t, decodePS(t, last), "Remove-Item")
 }
 
 func TestGuestRun_WindowsRejectsBadEnvName(t *testing.T) {
-	g := winGuest(t, captureServer(t, &sshCapture{}, nil, 0))
+	g := winGuest(t, (&winServer{}).start(t))
 	_, _, _, err := g.Run(context.Background(), "x", map[string]string{"A;rm": "1"}, time.Second)
 	require.Error(t, err)
 }
@@ -115,6 +98,10 @@ type winServer struct {
 	received []byte
 	serve    []byte
 	reported string
+	scripts  []string
+	stdin    []byte
+	output   string
+	exit     uint32
 }
 
 func (w *winServer) start(t *testing.T) int {
@@ -143,7 +130,11 @@ func (w *winServer) start(t *testing.T) int {
 			_, _ = io.ReadFull(r, data)
 			_, _ = r.ReadByte()
 			w.mu.Lock()
-			w.received = data
+			if strings.HasPrefix(name, ".vm-run-") {
+				w.scripts = append(w.scripts, string(data))
+			} else {
+				w.received = data
+			}
 			w.mu.Unlock()
 			ack()
 		case strings.HasPrefix(cmd, "scp -f "):
@@ -158,7 +149,15 @@ func (w *winServer) start(t *testing.T) int {
 			_, _ = ch.Write(w.serve)
 			_, _ = r.ReadByte()
 		default:
-			_, _ = io.ReadAll(r)
+			in, _ := io.ReadAll(r)
+			w.mu.Lock()
+			w.stdin = append(w.stdin, in...)
+			w.mu.Unlock()
+			if w.output != "" {
+				_, _ = ch.Write([]byte(w.output))
+				sendExitStatus(ch, w.exit)
+				return
+			}
 			answer := w.reported
 			if answer == "" {
 				w.mu.Lock()
@@ -210,13 +209,6 @@ func TestGuestDownload_WindowsVerifiesAndLeavesNothingOnFailure(t *testing.T) {
 		left, _ := os.ReadDir(dir)
 		assert.Empty(t, left, "no partial artifact on failure")
 	}
-}
-
-// Windows OpenSSH stalls when PowerShell reads a large stdin.
-func TestGuestRun_WindowsRefusesOversizeScript(t *testing.T) {
-	g := winGuest(t, (&winServer{}).start(t))
-	_, _, _, err := g.Run(context.Background(), strings.Repeat("#", 40<<10), nil, time.Second)
-	require.ErrorContains(t, err, "too large")
 }
 
 func TestGeneratePasswordFile_ModeComplexityNoOverwrite(t *testing.T) {

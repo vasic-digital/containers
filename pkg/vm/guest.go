@@ -2,14 +2,16 @@ package vm
 
 // Guest is an SSH client for a machine reached through a loopback port
 // forward. Linux guests use the POSIX/SCP client QEMUVM uses; Windows guests
-// (OpenSSH Server) use PowerShell for scripts and scp for files. Scripts travel on stdin,
+// (OpenSSH Server) copy scripts and files with scp and run scripts with PowerShell;
 // credentials come from files, nothing secret reaches a command line.
 
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -127,14 +129,50 @@ func (g *Guest) Run(ctx context.Context, script string, env map[string]string, t
 	if err != nil {
 		return "", "", -1, err
 	}
-	if len(prefix)+len(script) > maxWindowsScript {
-		return "", "", -1, fmt.Errorf("vm: script too large (%d bytes, limit %d); upload it and run the file", len(prefix)+len(script), maxWindowsScript)
-	}
-	var stdout, stderr bytes.Buffer
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	code, err := g.stream(ctx, psCommand(psRunStdin), strings.NewReader(prefix+script), &stdout, &stderr)
+	name, err := g.sendScript(ctx, prefix+script)
+	if err != nil {
+		return "", "", -1, err
+	}
+	var stdout, stderr bytes.Buffer
+	code, err := g.stream(ctx, psCommand(psRunFile(name)), nil, &stdout, &stderr)
 	return stdout.String(), stderr.String(), code, err
+}
+
+// sendScript copies script into the guest user's home directory and returns
+// its file name. Windows OpenSSH stalled when PowerShell read more than 4 KiB
+// of stdin (and on 1 MiB read as raw bytes), so nothing is streamed to it.
+func (g *Guest) sendScript(ctx context.Context, script string) (string, error) {
+	random := make([]byte, 8)
+	if _, err := rand.Read(random); err != nil {
+		return "", fmt.Errorf("vm: script name: %w", err)
+	}
+	name := fmt.Sprintf(".vm-run-%x.ps1", random)
+	f, err := os.CreateTemp("", "vm-run-*.ps1") // 0600
+	if err != nil {
+		return "", fmt.Errorf("vm: script: %w", err)
+	}
+	defer func() { _ = os.Remove(f.Name()) }()
+	_, err = f.WriteString(script)
+	if err = errors.Join(err, f.Close()); err != nil {
+		return "", fmt.Errorf("vm: script: %w", err)
+	}
+	if err := g.ssh.uploadAs(ctx, f.Name(), ".", name); err != nil {
+		return "", err
+	}
+	return name, nil
+}
+
+// psRunFile runs the uploaded script as a script block (no execution-policy or
+// encoding surprises) and removes it, since it may carry environment values.
+func psRunFile(name string) string {
+	return psPreamble +
+		"[Console]::OutputEncoding=New-Object Text.UTF8Encoding $false\n" +
+		"$p=Join-Path $env:USERPROFILE " + psQuote(name) + "\n" +
+		"try{$s=[IO.File]::ReadAllText($p,[Text.Encoding]::UTF8)}finally{Remove-Item -LiteralPath $p -Force}\n" +
+		"& ([ScriptBlock]::Create($s))\n" +
+		"if($LASTEXITCODE){exit $LASTEXITCODE}"
 }
 
 // Upload copies a host file into the guest. Windows transfers use the guest's
@@ -271,18 +309,7 @@ func (g *Guest) stream(ctx context.Context, command string, stdin io.Reader, std
 	return 0, nil
 }
 
-// maxWindowsScript bounds a script sent on stdin: Windows OpenSSH stalled on
-// a 1 MiB PowerShell stdin while 32 KiB passed.
-const maxWindowsScript = 32 << 10
-
 const psPreamble = "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'\n"
-
-// psRunStdin reads the whole script from stdin, keeping it off the command line.
-const psRunStdin = psPreamble +
-	"[Console]::OutputEncoding=New-Object Text.UTF8Encoding $false\n" +
-	"$s=(New-Object IO.StreamReader([Console]::OpenStandardInput(),[Text.Encoding]::UTF8)).ReadToEnd()\n" +
-	"& ([ScriptBlock]::Create($s))\n" +
-	"if($LASTEXITCODE){exit $LASTEXITCODE}"
 
 func psCommand(script string) string {
 	u := utf16.Encode([]rune(script))
