@@ -141,10 +141,20 @@ func (r *realSSHClient) Authenticate(ctx context.Context, port int, timeout time
 	if err != nil {
 		return fmt.Errorf("realSSHClient.Authenticate: dial %s: %w", addr, err)
 	}
+	// cfg.Timeout covers only the TCP dial. A forwarded port can accept while
+	// the guest stays silent, so the handshake needs its own deadline.
+	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
+		_ = conn.Close()
+		return fmt.Errorf("realSSHClient.Authenticate: set deadline: %w", err)
+	}
 	c, ch, reqs, err := ssh.NewClientConn(conn, addr, cfg)
 	if err != nil {
 		_ = conn.Close()
 		return fmt.Errorf("realSSHClient.Authenticate: ssh handshake: %w", err)
+	}
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		_ = c.Close()
+		return fmt.Errorf("realSSHClient.Authenticate: clear deadline: %w", err)
 	}
 	// Close any prior client before replacing it so a re-Authenticate
 	// (e.g. a new VM port on a reused client) does not leak the previous

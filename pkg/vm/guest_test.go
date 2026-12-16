@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -152,4 +153,31 @@ func TestCreateOverlayArgs(t *testing.T) {
 	assert.Equal(t,
 		[]string{"create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", "/g/base.qcow2", "/w/o.qcow2"},
 		overlayArgs("/g/base.qcow2", "/w/o.qcow2"))
+}
+
+// A forwarded port can accept while the guest is not answering; the handshake
+// must still honour its timeout.
+func TestRealSSHClient_Authenticate_SilentServerTimesOut(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer l.Close()
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			defer c.Close()
+		}
+	}()
+	done := make(chan error, 1)
+	go func() {
+		done <- newRealSSHClient("u", "").Authenticate(context.Background(), l.Addr().(*net.TCPAddr).Port, 500*time.Millisecond)
+	}()
+	select {
+	case err := <-done:
+		require.Error(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("handshake ignored its timeout")
+	}
 }
