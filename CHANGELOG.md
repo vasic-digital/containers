@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Added (`pkg/vm`: UEFI/TPM machines and Windows guests)
+- `MachineSpec`/`StartMachine`: q35, UEFI pflash (Secure Boot), swtpm TPM 2.0, nvme/virtio/sata
+  disks, CD-ROMs, loopback port forwards, optional network restriction, QMP over a unix socket
+  (send-key, screendump PNG/PPM, status, powerdown). Processes are owned by handle and die
+  with the caller (Linux).
+- `Guest`: SSH to `linux` or `windows` guests; on Windows, scripts and files go through `scp.exe`
+  (files are verified by SHA-256) because OpenSSH stalls on PowerShell stdin. Passwords come from 0600 files only.
+- `GeneratePasswordFile`, `CreateDisk`, `CreateOverlay`; `pkg/vm/unattend` builds unattended
+  Windows answer media (needs `xorriso`); `cmd/vm-winimage install|session`.
+- `QEMUVM` (the Linux matrix path) and its argv are unchanged. WinRM is not implemented.
+- Known, not fixed here: `QEMUVM` passes `-monitor` (the human monitor) but its client speaks
+  QMP, so its powerdown and screendump do not work against a real QEMU.
+
 ### Fixed (host-direct Android emulator: signal only processes this run launched)
 - `KillByPort` signalled any process whose argv had `-port <n>`; `Cleanup` signalled any
   qemu-system-* running the AVD name; `Teardown` sent `adb emu kill` to whatever held the

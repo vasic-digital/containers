@@ -83,7 +83,11 @@ func newRealSSHClient(user, keyPath string) *realSSHClient {
 type realSSHClient struct {
 	user    string
 	keyPath string // optional; empty means "fall back to empty-password auth"
-	client  *ssh.Client
+	// password is used when keyPath is empty (set by Guest; never logged).
+	password string
+	// quote quotes a path for the guest's shell; nil means POSIX quoting.
+	quote  func(string) string
+	client *ssh.Client
 }
 
 // WaitForListener does a plain TCP probe of 127.0.0.1:<port> with the
@@ -126,7 +130,7 @@ func (r *realSSHClient) Authenticate(ctx context.Context, port int, timeout time
 		}
 		auths = []ssh.AuthMethod{ssh.PublicKeys(signer)}
 	} else {
-		auths = []ssh.AuthMethod{ssh.Password("")}
+		auths = []ssh.AuthMethod{ssh.Password(r.password)}
 	}
 	cfg := &ssh.ClientConfig{
 		User:            r.user,
@@ -139,10 +143,20 @@ func (r *realSSHClient) Authenticate(ctx context.Context, port int, timeout time
 	if err != nil {
 		return fmt.Errorf("realSSHClient.Authenticate: dial %s: %w", addr, err)
 	}
+	// cfg.Timeout covers only the TCP dial. A forwarded port can accept while
+	// the guest stays silent, so the handshake needs its own deadline.
+	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
+		_ = conn.Close()
+		return fmt.Errorf("realSSHClient.Authenticate: set deadline: %w", err)
+	}
 	c, ch, reqs, err := ssh.NewClientConn(conn, addr, cfg)
 	if err != nil {
 		_ = conn.Close()
 		return fmt.Errorf("realSSHClient.Authenticate: ssh handshake: %w", err)
+	}
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		_ = c.Close()
+		return fmt.Errorf("realSSHClient.Authenticate: clear deadline: %w", err)
 	}
 	// Close any prior client before replacing it so a re-Authenticate
 	// (e.g. a new VM port on a reused client) does not leak the previous
@@ -159,6 +173,11 @@ func (r *realSSHClient) Authenticate(ctx context.Context, port int, timeout time
 // The protocol header is `C<mode> <size> <basename>\n`, then the file
 // bytes, then a single NUL terminator.
 func (r *realSSHClient) Upload(ctx context.Context, hostPath, vmPath string) error {
+	return r.uploadAs(ctx, hostPath, filepath.Dir(vmPath), filepath.Base(vmPath))
+}
+
+// uploadAs sends hostPath into targetDir under targetName.
+func (r *realSSHClient) uploadAs(ctx context.Context, hostPath, targetDir, targetName string) error {
 	if r.client == nil {
 		return fmt.Errorf("realSSHClient.Upload: not authenticated; call Authenticate first")
 	}
@@ -180,10 +199,8 @@ func (r *realSSHClient) Upload(ctx context.Context, hostPath, vmPath string) err
 	if err != nil {
 		return fmt.Errorf("realSSHClient.Upload: stdin pipe: %w", err)
 	}
-	targetDir := filepath.Dir(vmPath)
-	targetName := filepath.Base(vmPath)
 	runErr := make(chan error, 1)
-	go func() { runErr <- session.Run("scp -t -- " + shellQuote(targetDir)) }()
+	go func() { runErr <- session.Run("scp -t -- " + r.quotePath(targetDir)) }()
 	// SW1-1: run the blocking SCP source exchange in a goroutine and select on
 	// ctx.Done(), mirroring Run()'s timeout pattern. The pre-fix body ran the
 	// header write, io.Copy(stdin, f), terminator write, and the final
@@ -293,7 +310,7 @@ func (r *realSSHClient) Download(ctx context.Context, vmPath, hostPath string) e
 	if err != nil {
 		return fmt.Errorf("realSSHClient.Download: stdout pipe: %w", err)
 	}
-	if err := session.Start("scp -f -- " + shellQuote(vmPath)); err != nil {
+	if err := session.Start("scp -f -- " + r.quotePath(vmPath)); err != nil {
 		return fmt.Errorf("realSSHClient.Download: scp -f %s: %w", vmPath, err)
 	}
 	// SW1-1: run the blocking SCP sink exchange in a goroutine and select on
@@ -372,6 +389,13 @@ func (r *realSSHClient) Download(ctx context.Context, vmPath, hostPath string) e
 		_ = session.Close()
 		return fmt.Errorf("realSSHClient.Download: timeout: %w", ctx.Err())
 	}
+}
+
+func (r *realSSHClient) quotePath(p string) string {
+	if r.quote != nil {
+		return r.quote(p)
+	}
+	return shellQuote(p)
 }
 
 func (r *realSSHClient) Close() error {
