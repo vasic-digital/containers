@@ -166,6 +166,9 @@ func (g *Guest) sendScript(ctx context.Context, script string) (string, error) {
 
 // psRunFile runs the uploaded script as a script block (no execution-policy or
 // encoding surprises) and removes it, since it may carry environment values.
+// The file is gone before the script runs, so $PSCommandPath is empty. If the
+// connection drops before PowerShell starts, the file (env values included)
+// stays in the guest user's profile.
 func psRunFile(name string) string {
 	return psPreamble +
 		"[Console]::OutputEncoding=New-Object Text.UTF8Encoding $false\n" +
