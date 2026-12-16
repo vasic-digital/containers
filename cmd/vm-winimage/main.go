@@ -26,8 +26,10 @@ import (
 	"log"
 	"net"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"digital.vasic.containers/pkg/vm"
@@ -68,6 +70,14 @@ func (m *machineFlags) spec(disk, vars string, sshPort int) vm.MachineSpec {
 		Forwards:  []vm.PortForward{{HostPort: sshPort, GuestPort: 22}},
 		QMPSocket: filepath.Join(m.sockDir, "qmp.sock"),
 	}
+}
+
+// runContext is cancelled on Ctrl-C or SIGTERM too, so deferred cleanup (the
+// answer media holds the password) still runs when a run is interrupted.
+func runContext(timeout time.Duration) (context.Context, context.CancelFunc) {
+	sctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, cancel := context.WithTimeout(sctx, timeout)
+	return ctx, func() { cancel(); stop() }
 }
 
 func freePort() (int, error) {
@@ -189,7 +199,7 @@ func install(args []string) (int, error) {
 		return 2, err
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), m.timeout)
+	ctx, cancel := runContext(m.timeout)
 	defer cancel()
 
 	media := filepath.Join(abs, "unattend.iso")
@@ -219,7 +229,7 @@ func install(args []string) (int, error) {
 	log.Printf("qemu pid %d, ssh forward 127.0.0.1:%d", inst.PID(), port)
 
 	// "Press any key to boot from CD": Enter also confirms a boot menu.
-	for i := 0; i < 40; i++ { // a loaded host reaches the prompt late
+	for i := 0; i < 40 && ctx.Err() == nil; i++ { // a loaded host reaches the prompt late
 		if err := inst.SendKey(ctx, "ret"); err != nil {
 			log.Printf("sendkey: %v", err)
 		}
@@ -307,7 +317,7 @@ func session(args []string) (int, error) {
 	if m.pwFile == "" {
 		m.pwFile = filepath.Join(gdir, "admin.pw")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), m.timeout)
+	ctx, cancel := runContext(m.timeout)
 	defer cancel()
 
 	overlay, err := filepath.Abs(filepath.Join(*work, "overlay.qcow2"))
