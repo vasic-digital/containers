@@ -2,7 +2,7 @@ package vm
 
 // Guest is an SSH client for a machine reached through a loopback port
 // forward. Linux guests use the POSIX/SCP client QEMUVM uses; Windows guests
-// (OpenSSH Server) use PowerShell. Scripts and file bytes travel on stdin,
+// (OpenSSH Server) use PowerShell for scripts and scp for files. Scripts travel on stdin,
 // credentials come from files, nothing secret reaches a command line.
 
 import (
@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -65,6 +66,9 @@ func NewGuest(cfg GuestConfig) (*Guest, error) {
 			return nil, err
 		}
 		c.password = pw
+	}
+	if cfg.OS == GuestWindows {
+		c.quote = cmdQuote
 	}
 	return &Guest{cfg: cfg, ssh: c}, nil
 }
@@ -123,6 +127,9 @@ func (g *Guest) Run(ctx context.Context, script string, env map[string]string, t
 	if err != nil {
 		return "", "", -1, err
 	}
+	if len(prefix)+len(script) > maxWindowsScript {
+		return "", "", -1, fmt.Errorf("vm: script too large (%d bytes, limit %d); upload it and run the file", len(prefix)+len(script), maxWindowsScript)
+	}
 	var stdout, stderr bytes.Buffer
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -130,41 +137,34 @@ func (g *Guest) Run(ctx context.Context, script string, env map[string]string, t
 	return stdout.String(), stderr.String(), code, err
 }
 
-// Upload copies a host file into the guest.
+// Upload copies a host file into the guest. Windows transfers use the guest's
+// scp.exe (OpenSSH stalls when PowerShell reads a large stdin) and are then
+// verified by length and SHA-256.
 func (g *Guest) Upload(ctx context.Context, hostPath, guestPath string) error {
 	if g.cfg.OS == GuestLinux {
 		return g.ssh.Upload(ctx, hostPath, guestPath)
 	}
-	f, err := os.Open(hostPath)
+	target, err := windowsPath(guestPath)
+	if err != nil {
+		return err
+	}
+	want, err := hostDigest(hostPath)
 	if err != nil {
 		return fmt.Errorf("vm: upload: %w", err)
 	}
-	defer f.Close()
-	sum := sha256.New()
-	size, err := io.Copy(sum, f)
-	if err != nil {
-		return fmt.Errorf("vm: upload: %w", err)
+	dir := path.Dir(target)
+	if strings.HasSuffix(dir, ":") { // "C:" alone is the current directory on C
+		dir += "/"
 	}
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return fmt.Errorf("vm: upload: %w", err)
+	mkdir := "[void][IO.Directory]::CreateDirectory(" + psQuote(dir) + ")"
+	if _, stderr, code, err := g.Run(ctx, mkdir, nil, time.Minute); err != nil || code != 0 {
+		return fmt.Errorf("vm: upload %s: create directory: exit=%d err=%v stderr=%s", guestPath, code, err, truncate(stderr, 1024))
 	}
-	want := fmt.Sprintf("%d %X", size, sum.Sum(nil))
-	script := psPreamble + "$p=" + psQuote(guestPath) + "\n" +
-		"$d=[IO.Path]::GetDirectoryName($p); if($d){[void][IO.Directory]::CreateDirectory($d)}\n" +
-		"$i=[Console]::OpenStandardInput(); $o=[IO.File]::Create($p)\n" +
-		"try{$i.CopyTo($o)}finally{$o.Close()}\n" +
-		"$s=[IO.File]::OpenRead($p)\n" +
-		"try{$h=[Security.Cryptography.SHA256]::Create().ComputeHash($s);$n=$s.Length}finally{$s.Close()}\n" +
-		"[Console]::Out.WriteLine(\"$n \"+[BitConverter]::ToString($h).Replace('-',''))"
-	var stdout, stderr bytes.Buffer
-	code, err := g.stream(ctx, psCommand(script), f, &stdout, &stderr)
-	if err != nil || code != 0 {
-		return fmt.Errorf("vm: upload %s: exit=%d err=%v stderr=%s", guestPath, code, err, truncate(stderr.String(), 1024))
+	// scp names the file after the last element given in its header.
+	if err := g.ssh.uploadAs(ctx, hostPath, dir, path.Base(target)); err != nil {
+		return err
 	}
-	if got := strings.TrimSpace(stdout.String()); got != want {
-		return fmt.Errorf("vm: upload %s: length/sha256 mismatch: guest %q, host %q", guestPath, got, want)
-	}
-	return nil
+	return g.verifyDigest(ctx, guestPath, want)
 }
 
 // Download copies a guest file to the host; no file is left on failure.
@@ -172,22 +172,70 @@ func (g *Guest) Download(ctx context.Context, guestPath, hostPath string) error 
 	if g.cfg.OS == GuestLinux {
 		return g.ssh.Download(ctx, guestPath, hostPath)
 	}
+	source, err := windowsPath(guestPath)
+	if err != nil {
+		return err
+	}
 	tmp, err := os.CreateTemp(filepath.Dir(hostPath), ".download-*")
 	if err != nil {
 		return fmt.Errorf("vm: download: %w", err)
 	}
 	defer func() { _ = os.Remove(tmp.Name()) }()
-	script := psPreamble + "$f=[IO.File]::OpenRead(" + psQuote(guestPath) + ")\n" +
-		"$o=[Console]::OpenStandardOutput()\n" +
-		"try{$f.CopyTo($o); $o.Flush()}finally{$f.Close()}"
-	var stderr bytes.Buffer
-	code, err := g.stream(ctx, psCommand(script), nil, tmp, &stderr)
-	closeErr := tmp.Close()
-	if err != nil || code != 0 || closeErr != nil {
-		return fmt.Errorf("vm: download %s: exit=%d err=%v stderr=%s", guestPath, code, err, truncate(stderr.String(), 1024))
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("vm: download: %w", err)
+	}
+	if err := g.ssh.Download(ctx, source, tmp.Name()); err != nil {
+		return err
+	}
+	got, err := hostDigest(tmp.Name())
+	if err != nil {
+		return fmt.Errorf("vm: download: %w", err)
+	}
+	if err := g.verifyDigest(ctx, guestPath, got); err != nil {
+		return err
 	}
 	return os.Rename(tmp.Name(), hostPath)
 }
+
+// hostDigest returns "<length> <SHA-256 in upper-case hex>".
+func hostDigest(p string) (string, error) {
+	f, err := os.Open(p)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	sum := sha256.New()
+	size, err := io.Copy(sum, f)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%d %X", size, sum.Sum(nil)), nil
+}
+
+func (g *Guest) verifyDigest(ctx context.Context, guestPath, want string) error {
+	script := "$s=[IO.File]::OpenRead(" + psQuote(guestPath) + ")\n" +
+		"try{$h=[Security.Cryptography.SHA256]::Create().ComputeHash($s);$n=$s.Length}finally{$s.Close()}\n" +
+		"[Console]::Out.WriteLine(\"$n \"+[BitConverter]::ToString($h).Replace('-',''))"
+	stdout, stderr, code, err := g.Run(ctx, script, nil, 5*time.Minute)
+	if err != nil || code != 0 {
+		return fmt.Errorf("vm: verify %s: exit=%d err=%v stderr=%s", guestPath, code, err, truncate(stderr, 1024))
+	}
+	if got := strings.TrimSpace(stdout); got != want {
+		return fmt.Errorf("vm: transfer %s: length/sha256 mismatch: guest %q, host %q", guestPath, got, want)
+	}
+	return nil
+}
+
+// windowsPath normalises separators and rejects what cmd.exe double quotes
+// cannot carry literally.
+func windowsPath(p string) (string, error) {
+	if p == "" || strings.ContainsAny(p, "\"%\r\n") {
+		return "", fmt.Errorf("vm: unsupported guest path %q", p)
+	}
+	return strings.ReplaceAll(p, `\`, "/"), nil
+}
+
+func cmdQuote(p string) string { return `"` + p + `"` }
 
 // stream runs command with the given stdio, bounded by ctx.
 func (g *Guest) stream(ctx context.Context, command string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
@@ -222,9 +270,13 @@ func (g *Guest) stream(ctx context.Context, command string, stdin io.Reader, std
 	return 0, nil
 }
 
+// maxWindowsScript bounds a script sent on stdin: Windows OpenSSH stalled on
+// a 1 MiB PowerShell stdin while 32 KiB passed.
+const maxWindowsScript = 32 << 10
+
 const psPreamble = "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'\n"
 
-// psRunStdin reads the whole script from stdin so its length is unlimited.
+// psRunStdin reads the whole script from stdin, keeping it off the command line.
 const psRunStdin = psPreamble +
 	"[Console]::OutputEncoding=New-Object Text.UTF8Encoding $false\n" +
 	"$s=(New-Object IO.StreamReader([Console]::OpenStandardInput(),[Text.Encoding]::UTF8)).ReadToEnd()\n" +

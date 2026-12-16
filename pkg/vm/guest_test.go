@@ -1,10 +1,12 @@
 package vm
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -105,33 +107,116 @@ func TestGuestRun_WindowsRejectsBadEnvName(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestGuestUpload_WindowsStreamsBytesAndChecksLength(t *testing.T) {
-	data := []byte{0, 1, 2, '\r', '\n', 0xff}
-	src := filepath.Join(t.TempDir(), "f")
-	require.NoError(t, os.WriteFile(src, data, 0o600))
-	c := &sshCapture{}
-	sum := sha256.Sum256(data)
-	g := winGuest(t, captureServer(t, c, []byte("6 "+strings.ToUpper(hex.EncodeToString(sum[:]))+"\r\n"), 0))
-	require.NoError(t, g.Upload(context.Background(), src, `C:\t\o'k.bin`))
-	assert.Equal(t, data, c.stdin)
-	assert.Contains(t, decodePS(t, c.cmd), `'C:\t\o''k.bin'`)
-
-	corrupt := winGuest(t, captureServer(t, &sshCapture{}, []byte("6 00\r\n"), 0))
-	require.ErrorContains(t, corrupt.Upload(context.Background(), src, `C:\x`), "mismatch")
+// winServer emulates Windows OpenSSH: scp.exe for file bytes, PowerShell for
+// everything else. reported overrides the guest-side "length hash" answer.
+type winServer struct {
+	mu       sync.Mutex
+	commands []string
+	received []byte
+	serve    []byte
+	reported string
 }
 
-func TestGuestDownload_WindowsWritesStdoutAndFailsOnExit(t *testing.T) {
-	g := winGuest(t, captureServer(t, &sshCapture{}, []byte{9, 0, 8}, 0))
+func (w *winServer) start(t *testing.T) int {
+	t.Helper()
+	return startSSHServer(t, sshServerOpts{sessionHandler: func(t *testing.T, ch ssh.Channel, reqs <-chan *ssh.Request) {
+		cmd, ok := readExecCommand(reqs)
+		if !ok {
+			return
+		}
+		defer ch.Close()
+		w.mu.Lock()
+		w.commands = append(w.commands, cmd)
+		w.mu.Unlock()
+		r := bufio.NewReader(ch)
+		ack := func() { _, _ = ch.Write([]byte{0}) }
+		switch {
+		case strings.HasPrefix(cmd, "scp -t "):
+			ack()
+			var mode string
+			var n int
+			var name string
+			header, _ := r.ReadString('\n')
+			_, _ = fmt.Sscanf(header, "%s %d %s", &mode, &n, &name)
+			ack()
+			data := make([]byte, n)
+			_, _ = io.ReadFull(r, data)
+			_, _ = r.ReadByte()
+			w.mu.Lock()
+			w.received = data
+			w.mu.Unlock()
+			ack()
+		case strings.HasPrefix(cmd, "scp -f "):
+			_, _ = r.ReadByte()
+			if w.serve == nil {
+				_, _ = ch.Write([]byte("\x01no such file\n"))
+				sendExitStatus(ch, 1)
+				return
+			}
+			_, _ = fmt.Fprintf(ch, "C0666 %d f\n", len(w.serve))
+			_, _ = r.ReadByte()
+			_, _ = ch.Write(w.serve)
+			_, _ = r.ReadByte()
+		default:
+			_, _ = io.ReadAll(r)
+			answer := w.reported
+			if answer == "" {
+				w.mu.Lock()
+				data := w.received
+				if data == nil {
+					data = w.serve
+				}
+				answer = fmt.Sprintf("%d %X", len(data), sha256.Sum256(data))
+				w.mu.Unlock()
+			}
+			_, _ = ch.Write([]byte(answer + "\r\n"))
+		}
+		sendExitStatus(ch, 0)
+	}})
+}
+
+func TestGuestUpload_WindowsUsesSCPAndVerifiesHash(t *testing.T) {
+	data := bytes.Repeat([]byte{0, 1, '\r', '\n', 0xff}, 60_000) // > one pipe buffer
+	src := filepath.Join(t.TempDir(), "f")
+	require.NoError(t, os.WriteFile(src, data, 0o600))
+	w := &winServer{}
+	g := winGuest(t, w.start(t))
+	require.NoError(t, g.Upload(context.Background(), src, `C:\t dir\o'k.bin`))
+	assert.Equal(t, data, w.received)
+	assert.Contains(t, w.commands, `scp -t -- "C:/t dir"`)
+
+	bad := &winServer{reported: "5 00"}
+	require.ErrorContains(t, winGuest(t, bad.start(t)).Upload(context.Background(), src, `C:\x`), "mismatch")
+}
+
+func TestGuestTransfers_WindowsRejectUnquotablePaths(t *testing.T) {
+	g := winGuest(t, (&winServer{}).start(t))
+	for _, p := range []string{`C:\a"b`, `C:\%TEMP%\x`, "C:\\a\nb"} {
+		assert.Error(t, g.Upload(context.Background(), "/etc/hostname", p), p)
+		assert.Error(t, g.Download(context.Background(), p, filepath.Join(t.TempDir(), "d")), p)
+	}
+}
+
+func TestGuestDownload_WindowsVerifiesAndLeavesNothingOnFailure(t *testing.T) {
+	w := &winServer{serve: []byte{9, 0, 8}}
 	dst := filepath.Join(t.TempDir(), "d")
-	require.NoError(t, g.Download(context.Background(), `C:\a`, dst))
+	require.NoError(t, winGuest(t, w.start(t)).Download(context.Background(), `C:\a`, dst))
 	b, _ := os.ReadFile(dst)
 	assert.Equal(t, []byte{9, 0, 8}, b)
 
-	bad := winGuest(t, captureServer(t, &sshCapture{}, nil, 1))
-	dst2 := filepath.Join(t.TempDir(), "d2")
-	require.Error(t, bad.Download(context.Background(), `C:\missing`, dst2))
-	_, err := os.Stat(dst2)
-	assert.True(t, os.IsNotExist(err), "no partial artifact on failure")
+	for _, srv := range []*winServer{{}, {serve: []byte{1}, reported: "9 00"}} {
+		dir := t.TempDir()
+		require.Error(t, winGuest(t, srv.start(t)).Download(context.Background(), `C:\a`, filepath.Join(dir, "d")))
+		left, _ := os.ReadDir(dir)
+		assert.Empty(t, left, "no partial artifact on failure")
+	}
+}
+
+// Windows OpenSSH stalls when PowerShell reads a large stdin.
+func TestGuestRun_WindowsRefusesOversizeScript(t *testing.T) {
+	g := winGuest(t, (&winServer{}).start(t))
+	_, _, _, err := g.Run(context.Background(), strings.Repeat("#", 40<<10), nil, time.Second)
+	require.ErrorContains(t, err, "too large")
 }
 
 func TestGeneratePasswordFile_ModeComplexityNoOverwrite(t *testing.T) {

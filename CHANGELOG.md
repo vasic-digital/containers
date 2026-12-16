@@ -7,8 +7,8 @@
   disks, CD-ROMs, loopback port forwards, optional network restriction, QMP over a unix socket
   (send-key, screendump PNG/PPM, status, powerdown). Processes are owned by handle and die
   with the caller (Linux).
-- `Guest`: SSH to `linux` or `windows` guests; on Windows, scripts and file bytes travel on
-  stdin to PowerShell. Passwords come from 0600 files only.
+- `Guest`: SSH to `linux` or `windows` guests; on Windows, scripts travel on stdin to PowerShell
+  (at most 32 KiB) and files go through `scp.exe`, verified by SHA-256. Passwords come from 0600 files only.
 - `GeneratePasswordFile`, `CreateDisk`, `CreateOverlay`; `pkg/vm/unattend` builds unattended
   Windows answer media (needs `xorriso`); `cmd/vm-winimage install|session`.
 - `QEMUVM` (the Linux matrix path) and its argv are unchanged. WinRM is not implemented.
