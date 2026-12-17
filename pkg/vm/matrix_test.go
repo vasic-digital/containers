@@ -590,23 +590,23 @@ func (f *fakeVMKiller) Exists(pid int) bool {
 // TestKillByQEMUMonitorPort_StrictAdjacentMatch is the falsifiability
 // rehearsal target for C1. The fixture mixes:
 //
-//   - pid 1111: argv contains `-monitor tcp:127.0.0.1:14444,server,nowait`
+//   - pid 1111: argv contains `-qmp tcp:127.0.0.1:14444,server,nowait`
 //     → MUST match for monPort=14444
-//   - pid 2222: argv contains `-monitor tcp:127.0.0.1:24444,server,nowait`
+//   - pid 2222: argv contains `-qmp tcp:127.0.0.1:24444,server,nowait`
 //     (different port, distinct numerals) → MUST NOT match for 14444
-//   - pid 3333: argv contains `-monitor stdio` (no TCP form)
+//   - pid 3333: argv contains `-qmp stdio` (no TCP form)
 //     → MUST NOT match
-//   - pid 4444: argv contains `-monitor tcp:127.0.0.1:114444,server,nowait`
+//   - pid 4444: argv contains `-qmp tcp:127.0.0.1:114444,server,nowait`
 //     (port 114444 — substring "14444" appears inside "114444")
 //     → MUST NOT match for 14444 under strict equality. A weakened
 //     substring matcher WOULD match this; that's the bluff vector.
 func TestKillByQEMUMonitorPort_StrictAdjacentMatch(t *testing.T) {
 	walker := fakeVMProcWalker{
 		cmdlines: map[int][]string{
-			1111: {"qemu-system-x86_64", "-monitor", "tcp:127.0.0.1:14444,server,nowait", "-drive", "x"},
-			2222: {"qemu-system-x86_64", "-monitor", "tcp:127.0.0.1:24444,server,nowait"},
-			3333: {"qemu-system-x86_64", "-monitor", "stdio"},
-			4444: {"qemu-system-x86_64", "-monitor", "tcp:127.0.0.1:114444,server,nowait"},
+			1111: {"qemu-system-x86_64", "-qmp", "tcp:127.0.0.1:14444,server,nowait", "-drive", "x"},
+			2222: {"qemu-system-x86_64", "-qmp", "tcp:127.0.0.1:24444,server,nowait"},
+			3333: {"qemu-system-x86_64", "-qmp", "stdio"},
+			4444: {"qemu-system-x86_64", "-qmp", "tcp:127.0.0.1:114444,server,nowait"},
 		},
 	}
 	k := newFakeVMKiller()
@@ -632,8 +632,8 @@ func TestKillByQEMUMonitorPort_StrictAdjacentMatch(t *testing.T) {
 func TestKillByQEMUMonitorPort_NoMatch_NoOp(t *testing.T) {
 	walker := fakeVMProcWalker{
 		cmdlines: map[int][]string{
-			1111: {"qemu-system-x86_64", "-monitor", "stdio"},
-			2222: {"some-other-binary", "-monitor", "tcp:127.0.0.1:99999,server,nowait"},
+			1111: {"qemu-system-x86_64", "-qmp", "stdio"},
+			2222: {"some-other-binary", "-qmp", "tcp:127.0.0.1:99999,server,nowait"},
 		},
 	}
 	k := newFakeVMKiller()

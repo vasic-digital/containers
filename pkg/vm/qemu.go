@@ -196,7 +196,8 @@ func (v *QEMUVM) Boot(ctx context.Context, config VMConfig) (BootResult, error) 
 		"-drive", qemuDriveFile(config.QCowPath),
 		"-netdev", fmt.Sprintf("user,id=net0,hostfwd=tcp:127.0.0.1:%d-:22", sshPort),
 		"-device", "virtio-net-pci,netdev=net0",
-		"-monitor", fmt.Sprintf("tcp:127.0.0.1:%d,server,nowait", monPort),
+		"-qmp", fmt.Sprintf("tcp:127.0.0.1:%d,server,nowait", monPort),
+		"-monitor", "none",
 		"-serial", "null",
 	}
 
