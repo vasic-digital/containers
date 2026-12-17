@@ -206,6 +206,7 @@ func TestQEMUVM_Upload_Run_Download(t *testing.T) {
 //     pkg/emulator's Teardown test pattern (Group B).
 
 func TestTeardown_FastPath_SkipsOnMismatch(t *testing.T) {
+	noQEMUProcesses(t)
 	prev := killByPortHook
 	killByPortHook = func(_ context.Context, _ int) (KillReport, error) {
 		return KillReport{Matched: 0}, nil
@@ -229,6 +230,7 @@ func TestTeardown_FastPath_SkipsOnMismatch(t *testing.T) {
 }
 
 func TestTeardown_FastPath_SucceedsAfterKillByPort(t *testing.T) {
+	noQEMUProcesses(t)
 	prev := killByPortHook
 	killByPortHook = func(_ context.Context, _ int) (KillReport, error) {
 		return KillReport{Matched: 1, Sigtermed: []int{12345}}, nil
