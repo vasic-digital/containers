@@ -17,6 +17,9 @@
 - `Boot` passed `-monitor` (the human monitor) to a QMP client: screendump failed against a
   real QEMU and powerdown was silently ignored. It now passes `-qmp` (and `-monitor none`);
   `KillByQEMUMonitorPort` matches the new argv pair.
+- `Teardown` now succeeds when the guest honours powerdown: it records the processes on the
+  monitor port first, and if they are gone after the grace period it returns nil and signals
+  nothing (it used to report "did not exit" once QMP worked).
 
 ### Fixed (host-direct Android emulator: signal only processes this run launched)
 - `KillByPort` signalled any process whose argv had `-port <n>`; `Cleanup` signalled any

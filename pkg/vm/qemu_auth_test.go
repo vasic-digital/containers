@@ -94,6 +94,7 @@ func TestQEMUVM_AuthenticatesBeforeGuestInteraction(t *testing.T) {
 // x/crypto/ssh mux/keepalive goroutines (unbounded across a serial
 // matrix run reusing one QEMUVM).
 func TestQEMUVM_Teardown_ClosesSSHClient(t *testing.T) {
+	noQEMUProcesses(t)
 	prev := killByPortHook
 	killByPortHook = func(context.Context, int) (KillReport, error) {
 		return KillReport{Matched: 1, Sigtermed: []int{1}}, nil
