@@ -1,12 +1,22 @@
 package main
 
 import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"errors"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/crypto/ssh"
+
+	"digital.vasic.containers/pkg/vm"
 )
 
 // TestMain lets the test binary stand in for the command in a subprocess.
@@ -77,5 +87,64 @@ exec sleep 60`,
 	}
 	if _, err := os.Stat(media); !os.IsNotExist(err) {
 		t.Fatalf("answer media left behind (stat err %v)", err)
+	}
+	st, err := os.Stat(filepath.Join(out, vm.HostKeyFileName))
+	if err != nil || st.Mode().Perm() != 0o600 {
+		t.Fatalf("pinned host key not recorded 0600: %v", err)
+	}
+}
+
+// Without a pinned host key nothing may be booted or sent.
+func TestSession_FailsClosedWithoutPinnedHostKey(t *testing.T) {
+	golden, work := t.TempDir(), filepath.Join(t.TempDir(), "w")
+	code, err := run([]string{"session", "-golden", golden, "-work", work, "-sock-dir", t.TempDir()})
+	if code != 2 || err == nil || !strings.Contains(err.Error(), "host key") {
+		t.Fatalf("code=%d err=%v, want 2 and a host key error", code, err)
+	}
+	if _, err := os.Stat(work); !os.IsNotExist(err) {
+		t.Fatalf("work directory created before the pin was checked (stat err %v)", err)
+	}
+}
+
+// With one tolerated mismatch (a session) the wait ends at once; the machine
+// is never consulted.
+func TestWaitLogin_HostKeyMismatchIsFatal(t *testing.T) {
+	_, serverKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(serverKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	cfg := &ssh.ServerConfig{NoClientAuth: true}
+	cfg.AddHostKey(signer)
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() { _, _, _, _ = ssh.NewServerConn(c, cfg); _ = c.Close() }()
+		}
+	}()
+	pin := filepath.Join(t.TempDir(), vm.HostKeyFileName)
+	if _, err := vm.GenerateHostKey(pin); err != nil { // a different key
+		t.Fatal(err)
+	}
+	g, err := vm.NewGuest(vm.GuestConfig{OS: vm.GuestWindows, User: "u", HostKeyFile: pin,
+		Port: l.Addr().(*net.TCPAddr).Port})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := waitLogin(ctx, nil, g, "", 1); !errors.Is(err, vm.ErrHostKeyMismatch) {
+		t.Fatalf("err=%v, want a host key mismatch", err)
 	}
 }

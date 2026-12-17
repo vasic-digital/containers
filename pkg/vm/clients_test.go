@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -41,20 +42,34 @@ type sshServerOpts struct {
 	// authorizedKey, when non-nil, switches the server to public-key auth
 	// and accepts ONLY this key. When nil the server accepts any password.
 	authorizedKey ssh.PublicKey
+	// hostSigner is the server's host key; nil means testHostSigner().
+	hostSigner ssh.Signer
+	// passwords, when non-nil, counts password attempts that reach the server.
+	passwords *atomic.Int32
 }
+
+// testHostSigner is the default host key of the in-process servers, so tests
+// can pin it.
+var testHostSigner = sync.OnceValue(func() ssh.Signer {
+	key, err := rsa.GenerateKey(cryptorand.Reader, 2048)
+	if err != nil {
+		panic(err)
+	}
+	signer, err := ssh.NewSignerFromKey(key)
+	if err != nil {
+		panic(err)
+	}
+	return signer
+})
 
 // startSSHServer spins up a loopback SSH server and returns its listener
 // port. The listener is closed via t.Cleanup.
 func startSSHServer(t *testing.T, opts sshServerOpts) int {
 	t.Helper()
 
-	rsaKey, err := rsa.GenerateKey(cryptorand.Reader, 2048)
-	if err != nil {
-		t.Fatalf("startSSHServer: rsa.GenerateKey: %v", err)
-	}
-	hostSigner, err := ssh.NewSignerFromKey(rsaKey)
-	if err != nil {
-		t.Fatalf("startSSHServer: NewSignerFromKey: %v", err)
+	hostSigner := opts.hostSigner
+	if hostSigner == nil {
+		hostSigner = testHostSigner()
 	}
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -74,6 +89,9 @@ func startSSHServer(t *testing.T, opts sshServerOpts) int {
 		}
 	} else {
 		cfg.PasswordCallback = func(conn ssh.ConnMetadata, password []byte) (*ssh.Permissions, error) {
+			if opts.passwords != nil {
+				opts.passwords.Add(1)
+			}
 			return &ssh.Permissions{}, nil
 		}
 	}
