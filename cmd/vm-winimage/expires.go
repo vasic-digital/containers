@@ -18,12 +18,14 @@ const ExpiresFileName = "EXPIRES"
 // plausible start, so the marker never overstates the remaining life.
 const defaultEvalDays = 180
 
-// writeExpires atomically writes start+days as one RFC 3339 UTC line.
+// writeExpires atomically writes the UTC calendar date of start+days as one
+// YYYY-MM-DD line (the only grammar the consumer accepts; the time of day is
+// truncated, never rounded up, so the date is never later than the true expiry).
 func writeExpires(dir string, start time.Time, days int) error {
 	if days <= 0 {
 		return fmt.Errorf("eval-days must be positive, got %d", days)
 	}
-	body := start.UTC().AddDate(0, 0, days).Format(time.RFC3339) + "\n"
+	body := start.UTC().AddDate(0, 0, days).Format("2006-01-02") + "\n"
 	tmp, err := os.CreateTemp(dir, ".EXPIRES.*")
 	if err != nil {
 		return err

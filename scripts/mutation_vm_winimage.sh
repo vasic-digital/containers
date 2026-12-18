@@ -24,7 +24,9 @@ mutate() { # id file old new
 }
 mutate days-off-by-one expires.go 'AddDate(0, 0, days)' 'AddDate(0, 0, days+1)'
 mutate not-utc expires.go 'start.UTC().AddDate' 'start.AddDate'
-mutate no-trailing-newline expires.go 'time.RFC3339) + "\n"' 'time.RFC3339)'
+mutate rfc3339-written expires.go '"2006-01-02") + "\n"' 'time.RFC3339) + "\n"'
+mutate no-trailing-newline expires.go '"2006-01-02") + "\n"' '"2006-01-02")'
+mutate date-rounded-up expires.go 'start.UTC().AddDate(0, 0, days).Format' 'start.UTC().AddDate(0, 0, days).Add(23 * time.Hour).Format'
 mutate nonpositive-days-accepted expires.go 'if days <= 0 {' 'if days < 0 {'
 mutate mode-not-set expires.go 'os.Chmod(name, 0o644)' 'os.Chmod(name, 0o600)'
 mutate not-replaced expires.go 'os.Rename(name, filepath.Join(dir, ExpiresFileName))' 'os.Remove(filepath.Join(dir, ExpiresFileName))'

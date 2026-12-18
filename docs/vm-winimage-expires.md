@@ -5,16 +5,19 @@ verified and shut down cleanly. A failed or interrupted install writes none.
 
 ## Format
 
-- One line: an RFC 3339 timestamp in UTC (`Z`), then a single `\n`.
-  Example: `2027-06-16T09:30:00Z`
-- Value = install **start** time + `-eval-days` days (calendar days, UTC).
+- One line: a UTC date `YYYY-MM-DD`, then a single `\n`. Example: `2027-06-16`.
+  This is the only grammar the consumer (job_seeker `gates/release_candidate.sh`
+  probe `evalvalid:`, `scripts/rc_smoke_windows.sh`) accepts; a timestamp is
+  "not a YYYY-MM-DD date" and blocks forever.
+- Value = UTC date of install **start** time + `-eval-days` days. The time of
+  day is truncated, never rounded up.
 - Mode 0644, written atomically (temp file + rename); a stale marker from an
   earlier image is replaced.
 
 ## Consumer rule
 
-Treat the image as unusable when `EXPIRES` is missing, not parseable as
-RFC 3339, or not in the future.
+The image is usable only while today (UTC) is strictly before the `EXPIRES`
+date; missing, malformed or past => blocked.
 
 ## Duration source
 

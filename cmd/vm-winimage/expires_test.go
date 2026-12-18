@@ -3,10 +3,33 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
 )
+
+// consumerGrammar is copied from the consumer, job_seeker main:
+// gates/release_candidate.sh lines 52-56 (probe `evalvalid:`:
+// `[[ "$exp" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]` after `tr -d ' \r\n'`, then
+// valid only while today(UTC) < exp) and scripts/rc_smoke_windows.sh lines 28-31.
+// An RFC 3339 timestamp is "not a YYYY-MM-DD date" there and blocks forever.
+var consumerGrammar = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}$`)
+
+// Dates are computed in UTC and truncated, never rounded up: a late-evening
+// non-UTC start must not push the date past the true expiry.
+func TestWriteExpires_UTCDateTruncatedNotRoundedUp(t *testing.T) {
+	dir := t.TempDir()
+	// 2026-12-18T23:59:59-05:00 = 2026-12-19T04:59:59Z; +1 day -> 2026-12-20 UTC.
+	start := time.Date(2026, 12, 18, 23, 59, 59, 0, time.FixedZone("x", -5*3600))
+	if err := writeExpires(dir, start, 1); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(filepath.Join(dir, ExpiresFileName))
+	if string(b) != "2026-12-20\n" {
+		t.Fatalf("got %q", b)
+	}
+}
 
 func TestWriteExpires_FormatAndValue(t *testing.T) {
 	dir := t.TempDir()
@@ -18,12 +41,12 @@ func TestWriteExpires_FormatAndValue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// start 09:30Z + 180 days = 2027-06-16T09:30:00Z, UTC, one line, LF.
-	if got, want := string(b), "2027-06-16T09:30:00Z\n"; got != want {
+	// start 09:30Z + 180 days = 2027-06-16 UTC, one line, LF.
+	if got, want := string(b), "2027-06-16\n"; got != want {
 		t.Fatalf("EXPIRES = %q, want %q", got, want)
 	}
-	if _, err := time.Parse(time.RFC3339, strings.TrimSpace(string(b))); err != nil {
-		t.Fatal(err)
+	if !consumerGrammar.MatchString(strings.TrimSpace(string(b))) {
+		t.Fatalf("%q does not match the consumer grammar", b)
 	}
 	st, _ := os.Stat(filepath.Join(dir, ExpiresFileName))
 	if st.Mode().Perm() != 0o644 {
@@ -53,7 +76,7 @@ func TestWriteExpires_ReplacesStaleMarkerAtomically(t *testing.T) {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(p)
-	if string(b) != "2026-01-02T00:00:00Z\n" {
+	if string(b) != "2026-01-02\n" {
 		t.Fatalf("got %q", b)
 	}
 	if m, _ := filepath.Glob(filepath.Join(dir, ".EXPIRES.*")); len(m) != 0 {
