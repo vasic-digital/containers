@@ -28,6 +28,7 @@ const decoyEnv = "CONTAINERS_TEST_DECOY"
 // TestHelperDecoyProcess is not a test: it is the body of a decoy process.
 func TestHelperDecoyProcess(t *testing.T) {
 	if os.Getenv(decoyEnv) != "1" {
+		// SKIP-OK: re-exec helper, not a test: its body runs only in the decoy child where CONTAINERS_TEST_DECOY=1; the tests that launch it (TestOwnership_*) run for real in every normal `go test ./pkg/emulator`
 		t.Skip("helper process body")
 	}
 	time.Sleep(2 * time.Minute)

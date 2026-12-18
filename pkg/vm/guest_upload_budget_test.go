@@ -56,7 +56,7 @@ func TestUploadBudget_GrowsWithSizeAndNeverShrinksBelowFloor(t *testing.T) {
 	assert.Greater(t, UploadBudget(20<<30), UploadBudget(1<<30))
 }
 
-// Linux guests are unaffected by (and tolerate) the option.
+// A non-positive upload timeout is refused up front with a "positive" error rather than meaning "no budget".
 func TestWithUploadTimeout_RejectsNonPositive(t *testing.T) {
 	src := uploadSrc(t, 10)
 	w := &winServer{}

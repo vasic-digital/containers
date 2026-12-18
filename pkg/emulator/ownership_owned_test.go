@@ -124,6 +124,7 @@ func (l *decoyLauncher) StartWithEnv(ctx context.Context, env []string, _ string
 // Teardown of the same port is refused.
 func TestOwnership_BootThenTeardownStopsOurProcessOnly(t *testing.T) {
 	if os.Getenv(decoyEnv) == "1" {
+		// SKIP-OK: recursion guard, active only inside a decoy child process (CONTAINERS_TEST_DECOY=1, set by the launcher in ownership_decoy_test.go); the parent run of this test is not skipped and runs for real in `go test ./pkg/emulator`
 		t.Skip("inside a decoy")
 	}
 	prevHygiene := adbHygieneHook
