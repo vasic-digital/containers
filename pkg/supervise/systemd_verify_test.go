@@ -18,6 +18,7 @@ func needTool(t *testing.T, name string) string {
 	t.Helper()
 	p, err := exec.LookPath(name)
 	if err != nil {
+		// SKIP-OK: host tool/image absent; reason printed in the skip message
 		t.Skipf("%s not installed: cannot verify rendered output", name)
 	}
 	return p
@@ -83,6 +84,7 @@ func TestSystemdAnalyzeVerify_RejectsBrokenUnit(t *testing.T) {
 func TestQuadletGeneratorAndVerify(t *testing.T) {
 	gen := "/usr/lib/systemd/user-generators/podman-user-generator"
 	if _, err := os.Stat(gen); err != nil {
+		// SKIP-OK: host tool/image absent; reason printed in the skip message
 		t.Skipf("%s missing: cannot expand quadlet", gen)
 	}
 	needTool(t, "systemd-analyze")
@@ -111,6 +113,7 @@ func TestQuadletGeneratorAndVerify(t *testing.T) {
 func TestQuadletGeneratorRejectsBroken(t *testing.T) {
 	gen := "/usr/lib/systemd/user-generators/podman-user-generator"
 	if _, err := os.Stat(gen); err != nil {
+		// SKIP-OK: host tool/image absent; reason printed in the skip message
 		t.Skipf("%s missing", gen)
 	}
 	r, _ := RenderQuadlet(realSpec(t))
@@ -131,6 +134,7 @@ func TestPodmanParsesHealthCmd(t *testing.T) {
 	pm := needTool(t, "podman")
 	const img = "localhost/job_seeker:full"
 	if exec.Command(pm, "image", "exists", img).Run() != nil {
+		// SKIP-OK: host tool/image absent; reason printed in the skip message
 		t.Skipf("image %s not present", img)
 	}
 	name := "supervise-probe-" + filepath.Base(t.TempDir())
@@ -140,4 +144,41 @@ func TestPodmanParsesHealthCmd(t *testing.T) {
 	out, err := exec.Command(pm, "inspect", name, "--format", "{{json .Config.Healthcheck.Test}}").Output()
 	require.NoError(t, err)
 	assert.Equal(t, `["CMD-SHELL","'curl' '-f' 'http://x/a b'"]`, strings.TrimSpace(string(out)))
+}
+
+// Quadlet's Exec= splitter must hand systemd the escapes unchanged: %% and $$
+// stay doubled in the generated ExecStart (systemd then yields a literal % and
+// $ at run time), and a word with spaces stays one word (quadlet writes the space as \x20).
+func TestQuadletExecEscapesSurviveGenerator(t *testing.T) {
+	gen := "/usr/lib/systemd/user-generators/podman-user-generator"
+	if _, err := os.Stat(gen); err != nil {
+		// SKIP-OK: host tool absent; reason printed in the skip message
+		t.Skipf("%s missing", gen)
+	}
+	needTool(t, "systemd-analyze")
+	s := realSpec(t)
+	s.Command = []string{`a%b`, `$HOME`, `100%`, `two words`, `q"uote`, `back\slash`}
+	r, err := RenderQuadlet(s)
+	require.NoError(t, err)
+	src, out := t.TempDir(), t.TempDir()
+	_, err = Write(src, r)
+	require.NoError(t, err)
+	cmd := exec.Command(gen, out, out, out)
+	cmd.Env = append(os.Environ(), "QUADLET_UNIT_DIRS="+src)
+	b, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(b))
+	svc := filepath.Join(out, "jobseeker-api.service")
+	body, err := os.ReadFile(svc)
+	require.NoError(t, err)
+	var exe string
+	for _, l := range strings.Split(string(body), "\n") {
+		if strings.HasPrefix(l, "ExecStart=") {
+			exe = l
+		}
+	}
+	assert.Contains(t, exe, `a%%b $$HOME 100%% "two\x20words" "q\"uote" "back\\slash"`)
+	aout, err := analyze(t, svc)
+	assert.NoError(t, err, aout)
+	// mutation: an unescaped % must be flagged by the same oracle
+	assert.NotContains(t, exe, " a%b ")
 }
