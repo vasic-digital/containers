@@ -92,6 +92,10 @@ exec sleep 60`,
 	if err != nil || st.Mode().Perm() != 0o600 {
 		t.Fatalf("pinned host key not recorded 0600: %v", err)
 	}
+	// An interrupted install must not vouch for an image: no EXPIRES marker.
+	if _, err := os.Stat(filepath.Join(out, ExpiresFileName)); !os.IsNotExist(err) {
+		t.Fatalf("EXPIRES written for an interrupted install (stat err %v)", err)
+	}
 }
 
 // Without a pinned host key nothing may be booted or sent.
