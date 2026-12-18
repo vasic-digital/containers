@@ -41,5 +41,14 @@ mutate no-sort normalize.go 'return entries[i].hdr.Name < entries[j].hdr.Name' '
 mutate wallclock-kept normalize.go 'ModTime: time.Unix(epoch, 0).UTC()}' 'ModTime: e.hdr.ModTime.Add(0 * time.Duration(epoch))}'
 mutate duplicate-allowed normalize.go 'if seen[h.Name] {' 'if seen[h.Name] && false {'
 mutate content-dropped normalize.go 'io.NewSectionReader(in, e.offset, h.Size)' 'io.NewSectionReader(in, 0, h.Size)'
+# BuildLogged log-capture guarantees (pkg/imagebuild/imagebuild_log_test.go).
+mutate log-write-error-swallowed imagebuild.go 'logErr = fmt.Errorf("imagebuild: writing the build log: %w", werr)' '_ = werr'
+mutate log-stdout-dropped imagebuild.go '[][]byte{stdout, stderr}' '[][]byte{stderr, stdout[:0]}'
+mutate log-stderr-dropped imagebuild.go '[][]byte{stdout, stderr}' '[][]byte{stdout, stderr[:0]}'
+mutate no-log-on-failure imagebuild.go 'if log != nil {' 'if log != nil && runErr == nil {'
+mutate run-error-dropped-from-join imagebuild.go 'errors.Join(runErr, logErr)' 'errors.Join(logErr)'
+mutate log-error-dropped-from-join imagebuild.go 'errors.Join(runErr, logErr)' 'errors.Join(runErr)'
+mutate nil-log-guard-removed imagebuild.go 'if log != nil {' 'if true {'
+mutate success-despite-log-error imagebuild.go 'if runErr != nil || logErr != nil {' 'if runErr != nil {'
 [ $bad -eq 0 ] && { echo "all mutations killed"; exit 0; }
 exit 1
