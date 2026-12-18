@@ -33,6 +33,7 @@ func goodSpec() Spec {
 		ReadOnlyRootFS: true,
 		StopTimeout:    20 * time.Second,
 		After:          []string{"network-online.target"},
+		RequiresMounts: []string{"/srv/js/data", "/mnt/luks/js"},
 	}
 }
 
@@ -54,6 +55,9 @@ func unitInvariants(s Spec, c string) []string {
 	need("health", `"--health-on-failure=kill"`)
 	need("envfile", "EnvironmentFile=-/home/u/.config/job_seeker/env\n")
 	need("install", "WantedBy=default.target")
+	for _, m := range s.RequiresMounts {
+		need("requires-mounts-"+m, "RequiresMountsFor="+m+"\n")
+	}
 	for _, e := range s.EnvNames {
 		need("env-name-"+e, `"--env" "`+e+`"`)
 	}
@@ -161,6 +165,15 @@ func TestValidate_RejectsMutatedSpecs(t *testing.T) {
 		"health neg":        func(s *Spec) { s.Health.Retries = -1 },
 		"after bogus":       func(s *Spec) { s.After = []string{"x\nExecStart=/bin/evil"} },
 		"stop neg":          func(s *Spec) { s.StopTimeout = -1 },
+		"mount relative":    func(s *Spec) { s.RequiresMounts = []string{"mnt/x"} },
+		"mount empty":       func(s *Spec) { s.RequiresMounts = []string{""} },
+		"mount space":       func(s *Spec) { s.RequiresMounts = []string{"/mnt/a b"} },
+		"mount tab":         func(s *Spec) { s.RequiresMounts = []string{"/mnt/a\tb"} },
+		"mount backslash":   func(s *Spec) { s.RequiresMounts = []string{"/mnt/a\\b"} },
+		"mount percent":     func(s *Spec) { s.RequiresMounts = []string{"/mnt/%h"} },
+		"mount newline":     func(s *Spec) { s.RequiresMounts = []string{"/mnt/x\nExecStart=/bin/evil"} },
+		"mount dotdot":      func(s *Spec) { s.RequiresMounts = []string{"/mnt/../etc"} },
+		"mount trailing /":  func(s *Spec) { s.RequiresMounts = []string{"/mnt/x/"} },
 	}
 	require.NoError(t, goodSpec().Validate(), "control must be valid")
 	for name, m := range muts {
@@ -271,4 +284,30 @@ func TestUserDirs(t *testing.T) {
 
 func TestHealthCmdQuoting(t *testing.T) {
 	assert.Equal(t, `'a b' 'it'\''s'`, healthCmd([]string{"a b", "it's"}))
+}
+
+func TestRequiresMounts_RenderedInUnitSectionOfBothFormats(t *testing.T) {
+	cases := map[string]struct {
+		render func(Spec) (Rendered, error)
+		next   string // first section after [Unit]
+	}{
+		"unit":    {RenderUnit, "\n[Service]"},
+		"quadlet": {RenderQuadlet, "\n[Container]"},
+	}
+	for name, c := range cases {
+		r, err := c.render(goodSpec())
+		require.NoError(t, err, name)
+		end := strings.Index(r.Content, c.next)
+		require.Greater(t, end, 0, name)
+		assert.Contains(t, r.Content[:end],
+			"RequiresMountsFor=/srv/js/data\nRequiresMountsFor=/mnt/luks/js\n", name+": must be in [Unit]")
+	}
+}
+
+func TestRequiresMounts_AbsentWhenUnset(t *testing.T) {
+	s := goodSpec()
+	s.RequiresMounts = nil
+	r, err := RenderUnit(s)
+	require.NoError(t, err)
+	assert.NotContains(t, r.Content, "RequiresMountsFor")
 }

@@ -96,6 +96,13 @@ type Spec struct {
 	StopTimeout time.Duration
 	// After lists extra unit names to order after (e.g. network-online.target).
 	After []string
+	// RequiresMounts are absolute host paths rendered as RequiresMountsFor=
+	// in [Unit]: systemd then orders the service after, and requires, the
+	// mount units covering each path, so it starts only once e.g. a LUKS or
+	// external volume is mounted (and stops with it). Source paths of Volumes
+	// are NOT added automatically; list them here when they live on such a
+	// mount.
+	RequiresMounts []string
 }
 
 // Rendered is a generated file ready to write.
@@ -197,10 +204,22 @@ func (s Spec) validate(needExec bool) error {
 			return bad("negative health value")
 		}
 	}
+	for _, m := range s.RequiresMounts {
+		if err := validMountPath(m); err != nil {
+			return err
+		}
+	}
 	for _, a := range s.After {
 		if !unitRe.MatchString(a) {
 			return bad("after %q is not a unit name", a)
 		}
+	}
+	return nil
+}
+
+func validMountPath(m string) error {
+	if !path.IsAbs(m) || strings.ContainsAny(m, ":\x00\n\r %\"' \t\\") || path.Clean(m) != m {
+		return bad("requires-mount %q must be a clean absolute path without whitespace : %% quotes or backslash", m)
 	}
 	return nil
 }
