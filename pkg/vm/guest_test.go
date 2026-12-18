@@ -103,6 +103,8 @@ type winServer struct {
 	stdin    []byte
 	output   string
 	exit     uint32
+	// delay stalls every PowerShell step (not scp) to emulate a slow guest.
+	delay time.Duration
 }
 
 func (w *winServer) start(t *testing.T) int {
@@ -150,6 +152,7 @@ func (w *winServer) start(t *testing.T) int {
 			_, _ = ch.Write(w.serve)
 			_, _ = r.ReadByte()
 		default:
+			time.Sleep(w.delay)
 			in, _ := io.ReadAll(r)
 			w.mu.Lock()
 			w.stdin = append(w.stdin, in...)

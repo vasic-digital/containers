@@ -46,7 +46,7 @@ type GuestConfig struct {
 	// HostKeyFile holds the guest's pinned SSH host public key (required);
 	// see GenerateHostKey.
 	HostKeyFile string
-	Port         int    // loopback host port forwarded to guest:22
+	Port        int // loopback host port forwarded to guest:22
 }
 
 // Guest is a connected (after Connect) SSH session factory. It is not safe
@@ -54,6 +54,35 @@ type GuestConfig struct {
 type Guest struct {
 	cfg GuestConfig
 	ssh *realSSHClient
+	// budgetFor returns the time each guest-side step of an upload may take
+	// for a payload of size bytes. nil means UploadBudget.
+	budgetFor func(size int64) time.Duration
+}
+
+// UploadOption tunes Guest.Upload.
+type UploadOption func(*uploadOpts)
+
+type uploadOpts struct {
+	timeout    time.Duration
+	hasTimeout bool
+}
+
+// WithUploadTimeout sets the budget for EACH guest-side step of a Windows
+// upload (directory creation, then length/SHA-256 verification), replacing the
+// size-derived default. d must be positive. The scp transfer itself is bounded
+// only by ctx.
+func WithUploadTimeout(d time.Duration) UploadOption {
+	return func(o *uploadOpts) { o.timeout, o.hasTimeout = d, true }
+}
+
+// UploadBudget is the default per-step budget for an upload of size bytes: a
+// five minute floor plus one second per MiB (a 1 MiB/s worst-case disk and
+// hash rate), so a multi-GiB file is not cut off by a budget sized for a script.
+func UploadBudget(size int64) time.Duration {
+	if size < 0 {
+		size = 0
+	}
+	return 5*time.Minute + time.Duration(size>>20)*time.Second
 }
 
 // NewGuest validates cfg and loads the password.
@@ -190,7 +219,17 @@ func psRunFile(name string) string {
 // Upload copies a host file into the guest. Windows transfers use the guest's
 // scp.exe (OpenSSH stalls when PowerShell reads a large stdin) and are then
 // verified by length and SHA-256.
-func (g *Guest) Upload(ctx context.Context, hostPath, guestPath string) error {
+//
+// Each guest-side step of a Windows upload gets UploadBudget(size) unless
+// WithUploadTimeout says otherwise; Linux uploads are bounded by ctx alone.
+func (g *Guest) Upload(ctx context.Context, hostPath, guestPath string, opts ...UploadOption) error {
+	var o uploadOpts
+	for _, opt := range opts {
+		opt(&o)
+	}
+	if o.hasTimeout && o.timeout <= 0 {
+		return fmt.Errorf("vm: upload: timeout must be positive, got %s", o.timeout)
+	}
 	if g.cfg.OS == GuestLinux {
 		return g.ssh.Upload(ctx, hostPath, guestPath)
 	}
@@ -202,19 +241,31 @@ func (g *Guest) Upload(ctx context.Context, hostPath, guestPath string) error {
 	if err != nil {
 		return fmt.Errorf("vm: upload: %w", err)
 	}
+	var size int64
+	if st, err := os.Stat(hostPath); err == nil {
+		size = st.Size()
+	}
+	budget := o.timeout
+	if !o.hasTimeout {
+		budgetFor := g.budgetFor
+		if budgetFor == nil {
+			budgetFor = UploadBudget
+		}
+		budget = budgetFor(size)
+	}
 	dir := path.Dir(target)
 	if strings.HasSuffix(dir, ":") { // "C:" alone is the current directory on C
 		dir += "/"
 	}
 	mkdir := "[void][IO.Directory]::CreateDirectory(" + psQuote(dir) + ")"
-	if _, stderr, code, err := g.Run(ctx, mkdir, nil, time.Minute); err != nil || code != 0 {
+	if _, stderr, code, err := g.Run(ctx, mkdir, nil, budget); err != nil || code != 0 {
 		return fmt.Errorf("vm: upload %s: create directory: exit=%d err=%v stderr=%s", guestPath, code, err, truncate(stderr, 1024))
 	}
 	// scp names the file after the last element given in its header.
 	if err := g.ssh.uploadAs(ctx, hostPath, dir, path.Base(target)); err != nil {
 		return err
 	}
-	return g.verifyDigest(ctx, guestPath, want)
+	return g.verifyDigest(ctx, guestPath, want, budget)
 }
 
 // Download copies a guest file to the host; no file is left on failure.
@@ -241,10 +292,18 @@ func (g *Guest) Download(ctx context.Context, guestPath, hostPath string) error 
 	if err != nil {
 		return fmt.Errorf("vm: download: %w", err)
 	}
-	if err := g.verifyDigest(ctx, guestPath, got); err != nil {
+	if err := g.verifyDigest(ctx, guestPath, got, g.downloadBudget(tmp.Name())); err != nil {
 		return err
 	}
 	return os.Rename(tmp.Name(), hostPath)
+}
+
+func (g *Guest) downloadBudget(p string) time.Duration {
+	var size int64
+	if st, err := os.Stat(p); err == nil {
+		size = st.Size()
+	}
+	return UploadBudget(size)
 }
 
 // hostDigest returns "<length> <SHA-256 in upper-case hex>".
@@ -262,11 +321,11 @@ func hostDigest(p string) (string, error) {
 	return fmt.Sprintf("%d %X", size, sum.Sum(nil)), nil
 }
 
-func (g *Guest) verifyDigest(ctx context.Context, guestPath, want string) error {
+func (g *Guest) verifyDigest(ctx context.Context, guestPath, want string, budget time.Duration) error {
 	script := "$s=[IO.File]::OpenRead(" + psQuote(guestPath) + ")\n" +
 		"try{$h=[Security.Cryptography.SHA256]::Create().ComputeHash($s);$n=$s.Length}finally{$s.Close()}\n" +
 		"[Console]::Out.WriteLine(\"$n \"+[BitConverter]::ToString($h).Replace('-',''))"
-	stdout, stderr, code, err := g.Run(ctx, script, nil, 5*time.Minute)
+	stdout, stderr, code, err := g.Run(ctx, script, nil, budget)
 	if err != nil || code != 0 {
 		return fmt.Errorf("vm: verify %s: exit=%d err=%v stderr=%s", guestPath, code, err, truncate(stderr, 1024))
 	}
