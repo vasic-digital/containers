@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Added (`pkg/supervise`: systemd user-unit and quadlet supervision definitions)
+- `RenderUnit` / `RenderQuadlet` turn a `Spec` (image, command, restart policy, `MemoryMax`/
+  `CPUQuota`/`TasksMax`, health check, ports, volumes) into a rootless systemd user service or a
+  Podman quadlet `.container`; `Write` stores it atomically (0644, symlink-safe).
+- Environment is passed by variable NAME only (`--env NAME`, plus an optional `EnvironmentFile=-`
+  path that is never read); a value (`NAME=...`) is refused. ExecStart quoting escapes `"`, `\`,
+  `%` and `$`. Defaults are hardened (`--cap-drop=all`, `no-new-privileges`); a failing health
+  check kills the container so the restart policy applies.
+- The engine path is supplied by the caller (resolve it with `pkg/runtime`); nothing is hardcoded.
+  `pkg/runtime` still refuses `--restart` other than `no`: supervision belongs to systemd.
+
 ### Security (`pkg/vm`: Windows guest SSH host key is pinned)
 - `Guest` accepted any host key and sent the password over it. `GuestConfig.HostKeyFile` is now
   required; a missing or different key fails closed (`ErrHostKeyMismatch`), before authentication.
