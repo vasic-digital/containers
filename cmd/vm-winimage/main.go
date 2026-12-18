@@ -16,7 +16,7 @@
 // reinstalled.
 //
 // On success install also writes <dir>/EXPIRES (see docs/vm-winimage-expires.md):
-// install start + -eval-days (default 180), RFC 3339 UTC.
+// install start + -eval-days (default 180), a UTC YYYY-MM-DD date.
 //
 // Exit codes:
 //
