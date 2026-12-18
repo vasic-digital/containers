@@ -22,6 +22,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -197,8 +198,18 @@ func (b *Builder) BuildArgv(s Spec) ([]string, error) {
 	return append(args, ctxDir), nil
 }
 
-// Build builds s and returns the image ID the runtime wrote to its ID file.
+// Build builds s and returns the image ID the runtime wrote to its ID file. The build output is discarded; use
+// BuildLogged to keep it.
 func (b *Builder) Build(ctx context.Context, s Spec) (string, error) {
+	return b.BuildLogged(ctx, s, nil)
+}
+
+// BuildLogged is Build plus the runtime's build output: after the runtime exits, whether it succeeded or failed,
+// its stdout and then its stderr are written to log (nil discards them). The Executor interface returns both
+// streams only when the command ends, so the log is delivered once at the end and the relative order of stdout and
+// stderr lines is not preserved. If log cannot be written the build result is not reported as good: the write
+// error is returned (joined with the build error, if any) so a missing log is never mistaken for a recorded one.
+func (b *Builder) BuildLogged(ctx context.Context, s Spec, log io.Writer) (string, error) {
 	args, err := b.BuildArgv(s)
 	if err != nil {
 		return "", err
@@ -210,8 +221,21 @@ func (b *Builder) Build(ctx context.Context, s Spec) (string, error) {
 	defer os.RemoveAll(dir)
 	idFile := filepath.Join(dir, "iid")
 	args = append(args[:len(args)-1], "--iidfile", idFile, args[len(args)-1])
-	if err := b.run(ctx, args); err != nil {
-		return "", err
+	stdout, stderr, runErr := b.runCapture(ctx, args)
+	var logErr error
+	if log != nil {
+		for _, out := range [][]byte{stdout, stderr} {
+			if len(out) == 0 {
+				continue
+			}
+			if _, werr := log.Write(out); werr != nil {
+				logErr = fmt.Errorf("imagebuild: writing the build log: %w", werr)
+				break
+			}
+		}
+	}
+	if runErr != nil || logErr != nil {
+		return "", errors.Join(runErr, logErr)
 	}
 	id, err := os.ReadFile(idFile)
 	if err != nil || strings.TrimSpace(string(id)) == "" {
@@ -265,21 +289,27 @@ func (b *Builder) Remove(ctx context.Context, ref string) error {
 }
 
 func (b *Builder) run(ctx context.Context, args []string) error {
-	_, stderr, code, err := b.exec.ExecuteWithStderr(ctx, b.runtime, args...)
+	_, _, err := b.runCapture(ctx, args)
+	return err
+}
+
+// runCapture runs the runtime and returns its stdout and stderr along with the mapped error.
+func (b *Builder) runCapture(ctx context.Context, args []string) ([]byte, []byte, error) {
+	stdout, stderr, code, err := b.exec.ExecuteWithStderr(ctx, b.runtime, args...)
 	if cerr := ctx.Err(); cerr != nil {
-		return fmt.Errorf("imagebuild: %s %s: %w", b.runtime, args[0], cerr)
+		return stdout, stderr, fmt.Errorf("imagebuild: %s %s: %w", b.runtime, args[0], cerr)
 	}
 	if err != nil {
-		return fmt.Errorf("imagebuild: %s %s: %w", b.runtime, args[0], err)
+		return stdout, stderr, fmt.Errorf("imagebuild: %s %s: %w", b.runtime, args[0], err)
 	}
 	if code != 0 {
 		msg := strings.TrimSpace(string(stderr))
 		if len(msg) > 2000 {
 			msg = msg[len(msg)-2000:]
 		}
-		return fmt.Errorf("imagebuild: %s %s exited %d: %s", b.runtime, args[0], code, msg)
+		return stdout, stderr, fmt.Errorf("imagebuild: %s %s exited %d: %s", b.runtime, args[0], code, msg)
 	}
-	return nil
+	return stdout, stderr, nil
 }
 
 type localExecutor struct{}
