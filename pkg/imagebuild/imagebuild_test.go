@@ -14,6 +14,7 @@ import (
 type fakeExec struct {
 	calls  [][]string
 	code   int
+	stdout string
 	stderr string
 	err    error
 	effect func(args []string)
@@ -24,7 +25,7 @@ func (f *fakeExec) ExecuteWithStderr(_ context.Context, name string, args ...str
 	if f.effect != nil {
 		f.effect(args)
 	}
-	return nil, []byte(f.stderr), f.code, f.err
+	return []byte(f.stdout), []byte(f.stderr), f.code, f.err
 }
 
 func ctxDir(t *testing.T) string {
