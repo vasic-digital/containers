@@ -15,6 +15,9 @@
 // accepts only that key, so a golden image without the file must be
 // reinstalled.
 //
+// On success install also writes <dir>/EXPIRES (see docs/vm-winimage-expires.md):
+// install start + -eval-days (default 180), RFC 3339 UTC.
+//
 // Exit codes:
 //
 //	0 — everything ran and every script exited 0
@@ -189,9 +192,14 @@ func install(args []string) (int, error) {
 	index := fs.Int("image-index", 1, "image index inside install.wim")
 	diskGB := fs.Int("disk-gb", 40, "virtual disk size")
 	name := fs.String("computer-name", "WINGUEST", "guest computer name")
+	evalDays := fs.Int("eval-days", defaultEvalDays, "evaluation period in days, written to <dir>/EXPIRES (180 = Microsoft's published Windows Server 2025 Evaluation period)")
 	if err := fs.Parse(args); err != nil {
 		return 2, err
 	}
+	if *evalDays <= 0 {
+		return 2, fmt.Errorf("-eval-days must be positive, got %d", *evalDays)
+	}
+	installStart := time.Now()
 	if *iso == "" || *dir == "" || m.sockDir == "" {
 		return 2, errors.New("install needs -iso, -dir and -sock-dir")
 	}
@@ -296,7 +304,10 @@ func install(args []string) (int, error) {
 	if err := shutdown(ctx, inst, g); err != nil {
 		return 2, err
 	}
-	log.Printf("golden image: %s", disk)
+	if err := writeExpires(abs, installStart, *evalDays); err != nil {
+		return 2, err
+	}
+	log.Printf("golden image: %s (EXPIRES written, %d days from install start)", disk, *evalDays)
 	return 0, nil
 }
 
