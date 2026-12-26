@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# mutation_supervise.sh - paired mutations for pkg/supervise RequiresMounts (section 1.1). Each row breaks one
+# mutation_supervise.sh - paired mutations for pkg/supervise mounts and command units (section 1.1). Each row breaks one
 # guarantee in a throwaway copy and requires the package tests to FAIL; the unmutated copy must pass (control).
 # Exit 0 every mutation killed, 1 a survivor, 2 could not determine (never a pass).
 set -u
@@ -24,8 +24,7 @@ mutate mounts-not-rendered render.go 'fmt.Fprintf(b, "RequiresMountsFor=%s\n", m
 mutate mounts-wrong-directive render.go '"RequiresMountsFor=%s\n"' '"RequiresMountsFor=%s \n"'
 mutate mounts-in-service-section render.go 'for _, m := range s.RequiresMounts {
 		fmt.Fprintf(b, "RequiresMountsFor=%s\n", m)
-	}
-	if s.Restart.StartLimitBurst > 0 {' 'if s.Restart.StartLimitBurst > 0 {'
+	}' ''
 mutate mounts-unvalidated spec.go 'if err := validMountPath(m); err != nil {' 'if err := validMountPath("/ok"+m[:0]); err != nil {'
 mutate mount-relative-allowed spec.go '!path.IsAbs(m) ||' 'false ||'
 mutate mount-unclean-allowed spec.go ' || path.Clean(m) != m {' ' {'
@@ -33,5 +32,23 @@ mutate mount-percent-allowed spec.go ':\x00\n\r %\"'"'"' \t\\' ':\x00\n\r \"'"'"
 mutate mount-space-allowed spec.go ':\x00\n\r %\"'"'"' \t\\' ':\x00\n\r%\"'"'"'\t\\'
 mutate mount-tab-allowed spec.go ':\x00\n\r %\"'"'"' \t\\' ':\x00\n\r %\"'"'"' \\'
 mutate mount-backslash-allowed spec.go ':\x00\n\r %\"'"'"' \t\\' ':\x00\n\r %\"'"'"' \t'
+mutate condition-not-rendered render.go 'fmt.Fprintf(b, "ConditionPathIsMountPoint=%s\n", m)' '_ = m'
+mutate condition-weaker render.go 'ConditionPathIsMountPoint=' 'ConditionPathExists='
+mutate condition-ored render.go 'ConditionPathIsMountPoint=' 'ConditionPathIsMountPoint=|'
+mutate condition-unvalidated spec.go 'for _, m := range s.ConditionMountPoints {
+		if err := validMountPath(m); err != nil {' 'for _, m := range s.ConditionMountPoints {
+		if err := validMountPath("/ok"+m[:0]); err != nil {'
+mutate condition-root-allowed spec.go 'if m == "/" {' 'if m == "" {'
+mutate command-condition-dropped command.go ', ConditionMountPoints: c.ConditionMountPoints}' '}'
+mutate command-mounts-dropped command.go 'RequiresMounts: c.RequiresMounts, ' ''
+mutate command-common-unvalidated command.go 'if err := c.common().validateCommon(); err != nil {' 'if err := clean("name", c.Name); err != nil {'
+mutate command-empty-allowed command.go 'return bad("command needs at least the binary path")' 'return nil'
+mutate command-relative-allowed command.go '!path.IsAbs(bin) ||' 'false ||'
+mutate command-unclean-allowed command.go 'path.Clean(bin) != bin ||' 'false ||'
+mutate command-metachars-allowed command.go 'strings.ContainsAny(bin, " \t%$\"'"'"'\\")' 'strings.ContainsAny(bin, " ")'
+mutate command-newline-allowed command.go 'if err := clean("command", a); err != nil {' 'if err := clean("command", a[:0]); err != nil {'
+mutate command-unquoted command.go 'quoteAll(c.Command)' 'strings.Join(c.Command, " ")'
+mutate command-type-simple command.go 'Type=exec\n' 'Type=simple\n'
+mutate command-stop-timeout-dropped command.go 'if c.StopTimeout > 0 {' 'if c.StopTimeout < 0 {'
 [ $bad -eq 0 ] && { echo "all mutations killed"; exit 0; }
 exit 1

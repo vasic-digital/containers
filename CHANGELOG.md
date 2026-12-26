@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added (`pkg/supervise`: host command units and a mount-point start condition)
+- `RenderCommandUnit` turns a `CommandSpec` (argv, restart policy, limits, `EnvFile`, ordering) into
+  a rootless `Type=exec` user service without a container, e.g. for a watcher beside a container unit.
+- `ConditionMountPoints` on `Spec` and `CommandSpec` renders `ConditionPathIsMountPoint=`: the unit is
+  not started unless every path is a mount point. It covers volumes mounted by hand or by udisks,
+  where `RequiresMounts` adds no requirement. A skipped start is not retried by `Restart=`.
+  Unset renders nothing, so existing units are unchanged.
+
 ### Added (`pkg/supervise`: systemd user-unit and quadlet supervision definitions)
 - `RenderUnit` / `RenderQuadlet` turn a `Spec` (image, command, restart policy, `MemoryMax`/
   `CPUQuota`/`TasksMax`, health check, ports, volumes) into a rootless systemd user service or a

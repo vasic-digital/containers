@@ -64,6 +64,9 @@ func (s Spec) unitSection(b *strings.Builder) {
 	for _, m := range s.RequiresMounts {
 		fmt.Fprintf(b, "RequiresMountsFor=%s\n", m)
 	}
+	for _, m := range s.ConditionMountPoints {
+		fmt.Fprintf(b, "ConditionPathIsMountPoint=%s\n", m)
+	}
 	if s.Restart.StartLimitBurst > 0 {
 		fmt.Fprintf(b, "StartLimitBurst=%d\n", s.Restart.StartLimitBurst)
 	}
