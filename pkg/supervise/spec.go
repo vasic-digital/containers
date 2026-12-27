@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // RestartPolicy is the systemd Restart= value.
@@ -160,6 +161,11 @@ func clean(field, v string) error {
 	return nil
 }
 
+// continues reports whether a line ending in v would be joined with the next
+// one, which silently swallows that directive (e.g. a mount guard). systemd
+// joins on a final backslash; quadlet also when whitespace follows it.
+func continues(v string) bool { return strings.HasSuffix(strings.TrimSpace(v), `\`) }
+
 // Validate checks the spec without rendering.
 func (s Spec) Validate() error { return s.validate(true) }
 
@@ -218,8 +224,11 @@ func (s Spec) validateCommon() error {
 	if err := clean("description", s.Description); err != nil {
 		return err
 	}
-	if s.EnvFile != "" && (!path.IsAbs(s.EnvFile) || strings.ContainsAny(s.EnvFile, "\x00\n\r %")) {
-		return bad("env file must be an absolute path without spaces or %%")
+	if continues(s.Description) {
+		return bad("description must not end in a backslash")
+	}
+	if s.EnvFile != "" && (!path.IsAbs(s.EnvFile) || strings.ContainsAny(s.EnvFile, "\x00\n\r %\\")) {
+		return bad("env file must be an absolute path without spaces, %% or backslash")
 	}
 	switch s.Restart.Policy {
 	case RestartNo, RestartOnFailure, RestartAlways, RestartOnAbnormal:
@@ -262,9 +271,27 @@ func (s Spec) validateCommon() error {
 	return nil
 }
 
+// Longest path (PATH_MAX without its NUL) and path component systemd accepts.
+const (
+	maxPath      = 4095
+	maxComponent = 255
+)
+
 func validMountPath(m string) error {
-	if !path.IsAbs(m) || strings.ContainsAny(m, ":\x00\n\r %\"' \t\\") || path.Clean(m) != m {
+	if !path.IsAbs(m) || strings.ContainsAny(m, ": %\"'\\") || path.Clean(m) != m {
 		return bad("mount path %q must be a clean absolute path without whitespace : %% quotes or backslash", m)
+	}
+	if !utf8.ValidString(m) || strings.ContainsFunc(m, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+		return bad("mount path %q contains a control character or invalid UTF-8", m)
+	}
+	// systemd ignores a longer path with only a warning, which drops the guard.
+	if len(m) > maxPath {
+		return bad("mount path is longer than %d bytes", maxPath)
+	}
+	for _, c := range strings.Split(m, "/") {
+		if len(c) > maxComponent {
+			return bad("mount path has a component longer than %d bytes", maxComponent)
+		}
 	}
 	return nil
 }
@@ -272,6 +299,9 @@ func validMountPath(m string) error {
 func validVolume(v Volume) error {
 	if !path.IsAbs(v.Target) || strings.ContainsAny(v.Target, ":\x00\n\r %\"' \t") {
 		return bad("volume target %q must be an absolute path without : %% quotes or whitespace", v.Target)
+	}
+	if continues(v.Target) {
+		return bad("volume target %q must not end in a backslash", v.Target)
 	}
 	if path.IsAbs(v.Source) {
 		if strings.ContainsAny(v.Source, ":\x00\n\r %\"' \t") || path.Clean(v.Source) != v.Source {

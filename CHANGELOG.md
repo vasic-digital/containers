@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed (`pkg/supervise`: values that silently removed a directive)
+- A `Description` or volume `Target` ending in a backslash, and any backslash in `EnvFile`, are now
+  refused. They joined the next line of the file, so a mount guard or `ExecStart=` could disappear.
+- `RequiresMounts` and `ConditionMountPoints` refuse control characters, invalid UTF-8, components over
+  255 bytes and paths over 4095 bytes. systemd ignores over-long and non-UTF-8 paths, dropping the guard.
+
 ### Added (`pkg/supervise`: start and stop a unit with a mount)
 - `BindsTo` and `WantedBy` on `Spec` and `CommandSpec`, for all three renderers. `WantedBy` replaces
   the fixed `default.target`, which stays the default; unset fields render the same text as before.
