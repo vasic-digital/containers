@@ -96,7 +96,20 @@ type Spec struct {
 	// StopTimeout is the grace period before SIGKILL (0 = engine default).
 	StopTimeout time.Duration
 	// After lists extra unit names to order after (e.g. network-online.target).
+	// Unit names here, in BindsTo and in WantedBy may carry systemd escapes
+	// as printed by systemd-escape, e.g. `run-media-u-my\x2ddata.mount`.
 	After []string
+	// BindsTo lists units this one cannot run without: it stops when one of
+	// them stops, and a start fails if one does not exist. List the same unit
+	// in After too, so that it must be active before this unit starts.
+	BindsTo []string
+	// WantedBy lists the units that start this one once it is enabled; empty
+	// means default.target. For a service on a volume mounted by hand or by
+	// udisks at M, whose mount unit is MU, use ConditionMountPoints M and
+	// After, BindsTo and WantedBy MU: mounting starts the service and
+	// unmounting stops it. A start while the volume is not mounted does not
+	// run the service and is not retried.
+	WantedBy []string
 	// RequiresMounts are absolute host paths rendered as RequiresMountsFor=
 	// in [Unit]: systemd then orders the service after, and requires, the
 	// mount units covering each path, so it starts only once e.g. a LUKS or
@@ -111,8 +124,8 @@ type Spec struct {
 	// itself, not a directory below it. systemd checks them at every start,
 	// however the volume was mounted. If one is not mounted the start is
 	// SKIPPED, not failed: Restart= does not retry it, so whatever mounts the
-	// volume must start the unit afterwards. Unlike RequiresMounts, a later
-	// unmount does not stop the service.
+	// volume must start the unit afterwards (see WantedBy). Unlike
+	// RequiresMounts, a later unmount does not stop the service (see BindsTo).
 	ConditionMountPoints []string
 }
 
@@ -127,7 +140,7 @@ var (
 	nameRe   = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,62}$`)
 	envRe    = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	sizeRe   = regexp.MustCompile(`^[1-9][0-9]*[KMGT]?$`)
-	unitRe   = regexp.MustCompile(`^[A-Za-z0-9:_.@-]+\.(service|target|socket|mount)$`)
+	unitRe   = regexp.MustCompile(`^([A-Za-z0-9:_.@-]|\\x[0-9a-f]{2})+\.(service|target|socket|mount)$`)
 	portRe   = regexp.MustCompile(`^(([0-9]{1,3}(\.[0-9]{1,3}){3}|\[[0-9a-fA-F:]+\]):)?[0-9]{1,5}:[0-9]{1,5}(/(tcp|udp))?$`)
 	imageRe  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/:@+-]*$`)
 	volNameR = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
@@ -236,9 +249,14 @@ func (s Spec) validateCommon() error {
 			return bad("condition mount point / is always mounted and guards nothing")
 		}
 	}
-	for _, a := range s.After {
-		if !unitRe.MatchString(a) {
-			return bad("after %q is not a unit name", a)
+	for _, d := range []struct {
+		field string
+		units []string
+	}{{"after", s.After}, {"binds-to", s.BindsTo}, {"wanted-by", s.WantedBy}} {
+		for _, u := range d.units {
+			if !unitRe.MatchString(u) {
+				return bad("%s %q is not a unit name", d.field, u)
+			}
 		}
 	}
 	return nil

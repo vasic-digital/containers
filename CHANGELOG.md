@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Added (`pkg/supervise`: start and stop a unit with a mount)
+- `BindsTo` and `WantedBy` on `Spec` and `CommandSpec`, for all three renderers. `WantedBy` replaces
+  the fixed `default.target`, which stays the default; unset fields render the same text as before.
+  With `ConditionMountPoints` they tie a service to a volume mounted by hand or by udisks: see `WantedBy`.
+- `After`, `BindsTo` and `WantedBy` accept systemd-escaped unit names (`my\x2ddata.mount`), so a mount
+  path with a hyphen works. Only `\x` plus two lowercase hex digits is accepted, as `systemd-escape` prints.
+
 ### Fixed (`pkg/supervise`: stopping a rendered container unit ended `failed`)
 - `RenderUnit` now writes `Delegate=yes`. With `--cgroups=split` and no delegation systemd could not
   spawn `ExecStop=`/`ExecStopPost=` ("Device or resource busy"), so `podman stop --time` never ran and

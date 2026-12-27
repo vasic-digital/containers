@@ -25,7 +25,10 @@ type CommandSpec struct {
 	Limits  Limits
 	// StopTimeout is TimeoutStopSec (0 = systemd default).
 	StopTimeout time.Duration
-	After       []string
+	// After, BindsTo and WantedBy: see Spec.
+	After    []string
+	BindsTo  []string
+	WantedBy []string
 	// RequiresMounts and ConditionMountPoints: see Spec.
 	RequiresMounts       []string
 	ConditionMountPoints []string
@@ -35,7 +38,8 @@ type CommandSpec struct {
 // validation rules and one renderer for them.
 func (c CommandSpec) common() Spec {
 	return Spec{Name: c.Name, Description: c.Description, EnvFile: c.EnvFile,
-		Restart: c.Restart, Limits: c.Limits, StopTimeout: c.StopTimeout, After: c.After,
+		Restart: c.Restart, Limits: c.Limits, StopTimeout: c.StopTimeout,
+		After: c.After, BindsTo: c.BindsTo, WantedBy: c.WantedBy,
 		RequiresMounts: c.RequiresMounts, ConditionMountPoints: c.ConditionMountPoints}
 }
 
@@ -83,6 +87,6 @@ func RenderCommandUnit(c CommandSpec) (Rendered, error) {
 		fmt.Fprintf(&b, "TimeoutStopSec=%s\n", secs(c.StopTimeout))
 	}
 	fmt.Fprintf(&b, "ExecStart=%s\n", quoteAll(c.Command))
-	b.WriteString("\n[Install]\nWantedBy=default.target\n")
+	s.installSection(&b)
 	return Rendered{FileName: c.Name + ".service", Content: b.String()}, nil
 }

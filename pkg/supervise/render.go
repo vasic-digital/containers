@@ -61,6 +61,9 @@ func (s Spec) unitSection(b *strings.Builder) {
 	for _, a := range s.After {
 		fmt.Fprintf(b, "After=%s\n", a)
 	}
+	for _, u := range s.BindsTo {
+		fmt.Fprintf(b, "BindsTo=%s\n", u)
+	}
 	for _, m := range s.RequiresMounts {
 		fmt.Fprintf(b, "RequiresMountsFor=%s\n", m)
 	}
@@ -72,6 +75,16 @@ func (s Spec) unitSection(b *strings.Builder) {
 	}
 	if s.Restart.StartLimitInterval > 0 {
 		fmt.Fprintf(b, "StartLimitIntervalSec=%s\n", secs(s.Restart.StartLimitInterval))
+	}
+}
+
+func (s Spec) installSection(b *strings.Builder) {
+	b.WriteString("\n[Install]\n")
+	if len(s.WantedBy) == 0 {
+		b.WriteString("WantedBy=default.target\n")
+	}
+	for _, u := range s.WantedBy {
+		fmt.Fprintf(b, "WantedBy=%s\n", u)
 	}
 }
 
@@ -138,7 +151,7 @@ func RenderUnit(s Spec) (Rendered, error) {
 	stop = append(stop, s.Name)
 	fmt.Fprintf(&b, "ExecStop=%s\n", quoteAll(stop))
 	fmt.Fprintf(&b, "ExecStopPost=%s\n", quoteAll([]string{s.Executable, "rm", "--force", "--ignore", s.Name}))
-	b.WriteString("\n[Install]\nWantedBy=default.target\n")
+	s.installSection(&b)
 	return Rendered{FileName: s.Name + ".service", Content: b.String()}, nil
 }
 
@@ -189,7 +202,7 @@ func RenderQuadlet(s Spec) (Rendered, error) {
 	}
 	b.WriteString("\n[Service]\n")
 	s.serviceDirectives(&b)
-	b.WriteString("\n[Install]\nWantedBy=default.target\n")
+	s.installSection(&b)
 	return Rendered{FileName: s.Name + ".container", Content: b.String()}, nil
 }
 
