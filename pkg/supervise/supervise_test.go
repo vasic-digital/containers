@@ -54,6 +54,7 @@ func unitInvariants(s Spec, c string) []string {
 	need("nonewpriv", `"--security-opt=no-new-privileges"`)
 	need("health", `"--health-on-failure=kill"`)
 	need("envfile", "EnvironmentFile=-/home/u/.config/job_seeker/env\n")
+	need("delegate", "\nNotifyAccess=all\nDelegate=yes\n")
 	need("install", "WantedBy=default.target")
 	for _, m := range s.RequiresMounts {
 		need("requires-mounts-"+m, "RequiresMountsFor="+m+"\n")
@@ -209,6 +210,7 @@ func TestInvariantsCatchMutatedOutput(t *testing.T) {
 		"nnp dropped":      {`"--security-opt=no-new-privileges" `, "", "nonewpriv"},
 		"health dropped":   {`"--health-on-failure=kill" `, "", "health"},
 		"envfile dropped":  {"EnvironmentFile=-/home/u/.config/job_seeker/env\n", "", "envfile"},
+		"delegate dropped": {"Delegate=yes\n", "", "delegate"},
 		"install dropped":  {"WantedBy=default.target", "", "install"},
 		"env name dropped": {`"--env" "API_TOKEN" `, "", "env-name-API_TOKEN"},
 		"env value leaked": {`"--env" "API_TOKEN"`, `"--env" "API_TOKEN=hunter2"`, "env-value-API_TOKEN"},

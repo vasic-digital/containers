@@ -100,7 +100,7 @@ func TestQuadletGeneratorAndVerify(t *testing.T) {
 	svc := filepath.Join(out, "jobseeker-api.service")
 	body, err := os.ReadFile(svc)
 	require.NoError(t, err, string(b))
-	for _, want := range []string{"--cap-drop all", "no-new-privileges", "--env DATABASE_URL", "--health-on-failure kill", "Restart=on-failure", "MemoryMax=512M"} {
+	for _, want := range []string{"--cap-drop all", "no-new-privileges", "--env DATABASE_URL", "--health-on-failure kill", "\nDelegate=yes\n", "Restart=on-failure", "MemoryMax=512M"} {
 		assert.Contains(t, string(body), want)
 	}
 	assert.NotContains(t, string(body), "API_TOKEN=")

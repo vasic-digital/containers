@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Fixed (`pkg/supervise`: stopping a rendered container unit ended `failed`)
+- `RenderUnit` now writes `Delegate=yes`. With `--cgroups=split` and no delegation systemd could not
+  spawn `ExecStop=`/`ExecStopPost=` ("Device or resource busy"), so `podman stop --time` never ran and
+  every stop ended `failed` with result `resources`; it now ends `inactive`/`success`. Re-render and
+  reinstall existing units to get the fix. Quadlet files were not affected: podman's generator adds
+  the line. Command units have no container and stay without it.
+
 ### Added (`pkg/supervise`: host command units and a mount-point start condition)
 - `RenderCommandUnit` turns a `CommandSpec` (argv, restart policy, limits, `EnvFile`, ordering) into
   a rootless `Type=exec` user service without a container, e.g. for a watcher beside a container unit.

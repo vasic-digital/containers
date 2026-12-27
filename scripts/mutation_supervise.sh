@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # mutation_supervise.sh - paired mutations for pkg/supervise mounts and command units (section 1.1). Each row breaks one
 # guarantee in a throwaway copy and requires the package tests to FAIL; the unmutated copy must pass (control).
+# -short leaves out the live unit test (live_stop_test.go).
 # Exit 0 every mutation killed, 1 a survivor, 2 could not determine (never a pass).
 set -u
 here="$(cd "$(dirname "$0")/.." && pwd)"
@@ -9,7 +10,7 @@ t="$(mktemp -d)" || exit 2
 trap 'rm -rf -- "${t:?}"' EXIT
 cp "$here/go.mod" "$here/go.sum" "$t/" || exit 2
 mkdir -p "$t/pkg" && cp -r "$here/pkg/." "$t/pkg/" || exit 2
-run() { (cd "$t" && go test -count=1 ./pkg/supervise >/dev/null 2>&1); }
+run() { (cd "$t" && go test -count=1 -short ./pkg/supervise >/dev/null 2>&1); }
 run || { echo "UNDETERMINED: control copy does not pass"; exit 2; }
 bad=0
 mutate() { # id file old new
@@ -32,6 +33,8 @@ mutate mount-percent-allowed spec.go ':\x00\n\r %\"'"'"' \t\\' ':\x00\n\r \"'"'"
 mutate mount-space-allowed spec.go ':\x00\n\r %\"'"'"' \t\\' ':\x00\n\r%\"'"'"'\t\\'
 mutate mount-tab-allowed spec.go ':\x00\n\r %\"'"'"' \t\\' ':\x00\n\r %\"'"'"' \\'
 mutate mount-backslash-allowed spec.go ':\x00\n\r %\"'"'"' \t\\' ':\x00\n\r %\"'"'"' \t'
+mutate delegate-dropped render.go 'NotifyAccess=all\nDelegate=yes\n' 'NotifyAccess=all\n'
+mutate delegate-off render.go 'all\nDelegate=yes' 'all\nDelegate=no'
 mutate condition-not-rendered render.go 'fmt.Fprintf(b, "ConditionPathIsMountPoint=%s\n", m)' '_ = m'
 mutate condition-weaker render.go 'ConditionPathIsMountPoint=' 'ConditionPathExists='
 mutate condition-ored render.go 'ConditionPathIsMountPoint=' 'ConditionPathIsMountPoint=|'
