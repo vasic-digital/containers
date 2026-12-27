@@ -88,7 +88,11 @@ func RenderUnit(s Spec) (Rendered, error) {
 	var b strings.Builder
 	b.WriteString(header)
 	s.unitSection(&b)
-	b.WriteString("\n[Service]\nType=notify\nNotifyAccess=all\n")
+	// Delegate=yes: --cgroups=split creates subcgroups inside the unit's cgroup.
+	// Without delegation systemd cannot spawn ExecStop=/ExecStopPost= there
+	// ("Device or resource busy") and every stop ends failed/resources.
+	// Podman's quadlet generator adds the same line itself.
+	b.WriteString("\n[Service]\nType=notify\nNotifyAccess=all\nDelegate=yes\n")
 	s.serviceDirectives(&b)
 
 	run := []string{s.Executable, "run", "--rm", "--replace", "--detach",
