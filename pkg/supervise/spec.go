@@ -1,6 +1,7 @@
 // Package supervise renders rootless systemd user units and Podman quadlet
 // .container files that supervise one container workload with a restart
-// policy, resource limits, environment passed BY NAME and a health check.
+// policy, resource limits, environment passed BY NAME and a health check, and
+// plain user units for one host command (CommandSpec).
 //
 // It only renders text (and writes it atomically on request). It never starts,
 // enables or talks to systemd; the caller does that. No secret value can enter
@@ -99,10 +100,20 @@ type Spec struct {
 	// RequiresMounts are absolute host paths rendered as RequiresMountsFor=
 	// in [Unit]: systemd then orders the service after, and requires, the
 	// mount units covering each path, so it starts only once e.g. a LUKS or
-	// external volume is mounted (and stops with it). Source paths of Volumes
-	// are NOT added automatically; list them here when they live on such a
-	// mount.
+	// external volume is mounted (and stops with it). The requirement holds
+	// only for mounts that have a unit file (e.g. from fstab); for a volume
+	// mounted by hand or by udisks use ConditionMountPoints. Source paths of
+	// Volumes are NOT added automatically; list them here when they live on
+	// such a mount.
 	RequiresMounts []string
+	// ConditionMountPoints are absolute host paths rendered as
+	// ConditionPathIsMountPoint= in [Unit]. Each must be the mount point
+	// itself, not a directory below it. systemd checks them at every start,
+	// however the volume was mounted. If one is not mounted the start is
+	// SKIPPED, not failed: Restart= does not retry it, so whatever mounts the
+	// volume must start the unit afterwards. Unlike RequiresMounts, a later
+	// unmount does not stop the service.
+	ConditionMountPoints []string
 }
 
 // Rendered is a generated file ready to write.
@@ -140,10 +151,7 @@ func clean(field, v string) error {
 func (s Spec) Validate() error { return s.validate(true) }
 
 func (s Spec) validate(needExec bool) error {
-	if !nameRe.MatchString(s.Name) {
-		return bad("name %q does not match %s", s.Name, nameRe)
-	}
-	if err := clean("description", s.Description); err != nil {
+	if err := s.validateCommon(); err != nil {
 		return err
 	}
 	if needExec && (!path.IsAbs(s.Executable) || clean("executable", s.Executable) != nil ||
@@ -163,9 +171,6 @@ func (s Spec) validate(needExec bool) error {
 			return bad("env %q is not a bare variable name (values are refused)", e)
 		}
 	}
-	if s.EnvFile != "" && (!path.IsAbs(s.EnvFile) || strings.ContainsAny(s.EnvFile, "\x00\n\r %")) {
-		return bad("env file must be an absolute path without spaces or %%")
-	}
 	for _, p := range s.Publish {
 		if !portRe.MatchString(p) {
 			return bad("publish %q is not [ip:]host:container[/proto]", p)
@@ -175,6 +180,33 @@ func (s Spec) validate(needExec bool) error {
 		if err := validVolume(v); err != nil {
 			return err
 		}
+	}
+	if h := s.Health; h != nil {
+		if len(h.Cmd) == 0 {
+			return bad("health needs a command")
+		}
+		for _, c := range h.Cmd {
+			if err := clean("health command", c); err != nil {
+				return err
+			}
+		}
+		if h.Interval < 0 || h.Timeout < 0 || h.Retries < 0 || h.StartPeriod < 0 {
+			return bad("negative health value")
+		}
+	}
+	return nil
+}
+
+// validateCommon checks the fields that container and command units share.
+func (s Spec) validateCommon() error {
+	if !nameRe.MatchString(s.Name) {
+		return bad("name %q does not match %s", s.Name, nameRe)
+	}
+	if err := clean("description", s.Description); err != nil {
+		return err
+	}
+	if s.EnvFile != "" && (!path.IsAbs(s.EnvFile) || strings.ContainsAny(s.EnvFile, "\x00\n\r %")) {
+		return bad("env file must be an absolute path without spaces or %%")
 	}
 	switch s.Restart.Policy {
 	case RestartNo, RestartOnFailure, RestartAlways, RestartOnAbnormal:
@@ -191,22 +223,17 @@ func (s Spec) validate(needExec bool) error {
 	if s.Limits.CPUPercent < 0 || s.Limits.CPUPercent > 6400 || s.Limits.Tasks < 0 {
 		return bad("cpu percent or tasks out of range")
 	}
-	if h := s.Health; h != nil {
-		if len(h.Cmd) == 0 {
-			return bad("health needs a command")
-		}
-		for _, c := range h.Cmd {
-			if err := clean("health command", c); err != nil {
-				return err
-			}
-		}
-		if h.Interval < 0 || h.Timeout < 0 || h.Retries < 0 || h.StartPeriod < 0 {
-			return bad("negative health value")
-		}
-	}
 	for _, m := range s.RequiresMounts {
 		if err := validMountPath(m); err != nil {
 			return err
+		}
+	}
+	for _, m := range s.ConditionMountPoints {
+		if err := validMountPath(m); err != nil {
+			return err
+		}
+		if m == "/" {
+			return bad("condition mount point / is always mounted and guards nothing")
 		}
 	}
 	for _, a := range s.After {
@@ -219,7 +246,7 @@ func (s Spec) validate(needExec bool) error {
 
 func validMountPath(m string) error {
 	if !path.IsAbs(m) || strings.ContainsAny(m, ":\x00\n\r %\"' \t\\") || path.Clean(m) != m {
-		return bad("requires-mount %q must be a clean absolute path without whitespace : %% quotes or backslash", m)
+		return bad("mount path %q must be a clean absolute path without whitespace : %% quotes or backslash", m)
 	}
 	return nil
 }
